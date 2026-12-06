@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hive finder · 50 km sphere</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/build/three.module.js",
+        "three/addons/": "./vendor/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="teleport-banner" id="teleportBanner" role="status" aria-live="polite" hidden>
+    <span class="teleport-kicker">lock acquired</span>
+    <p class="teleport-text" id="teleportText">locking on to —, awaiting teleport, remain seated.....</p>
+  </div>
+
+  <div class="dock">
+    <section class="panel" id="hivePanel" aria-label="Hive finder menu">
+      <div class="panel-head">
+        <h1>Hive finder</h1>
+        <span class="badge">R 50 km</span>
+      </div>
+      <p class="panel-sub">Seeded child spheres grown until contact · click an entry point</p>
+
+      <dl class="stats">
+        <div class="stat-wide"><dt>hive name</dt><dd id="statHiveName">—</dd></div>
+        <div><dt>seeds</dt><dd id="statSeeds">—</dd></div>
+        <div><dt>entry pts</dt><dd id="statEntries">—</dd></div>
+        <div><dt>loot chamber</dt><dd id="statLoot">—</dd></div>
+      </dl>
+
+      <button class="btn" id="searchBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2M20 11V5m0 6h-6"/></svg>
+        <span>Search</span>
+        <small>new hive</small>
+      </button>
+
+      <label class="switch">
+        <input id="xrayToggle" type="checkbox" />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">X-ray mode</span>
+      </label>
+
+      <label class="switch">
+        <input id="childLinkToggle" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">Child links <i class="swatch green"></i></span>
+      </label>
+
+      <label class="switch">
+        <input id="grandLinkToggle" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">Loot links <i class="swatch purple"></i></span>
+      </label>
+    </section>
+
+    <section class="submenu" id="entryActions" aria-label="Entry point actions" hidden>
+      <p class="submenu-title">entry point <span id="entryCoord">—</span></p>
+      <button class="action-btn lock" id="lockBtn" type="button">Lock in</button>
+      <button class="action-btn continue" id="continueBtn" type="button">Continue to explore</button>
+    </section>
+
+    <section class="panel yard" id="yardPanel" aria-label="Ship yard menu" hidden>
+      <div class="panel-head">
+        <button class="back-btn" id="yardBackBtn" type="button" aria-label="Back to map exploration">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <h1>Ship yard</h1>
+        <span class="badge" id="shipClassBadge">CLASS A</span>
+      </div>
+
+      <p class="yard-sub">
+        locked hive <b id="yardHive">—</b>
+        <span class="yard-coord" id="yardEntry">—</span>
+      </p>
+
+      <dl class="ship-stats">
+        <div><dt>ship class</dt><dd id="shipClass">—</dd></div>
+        <div class="stat-wide"><dt>ship name</dt><dd id="shipName">—</dd></div>
+        <div><dt>ship speed</dt><dd id="shipSpeed">—</dd></div>
+        <div><dt>ship shield</dt><dd id="shipShield">—</dd></div>
+      </dl>
+
+      <button class="btn" id="newShipBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2M20 11V5m0 6h-6"/></svg>
+        <span>New ship</span>
+        <small>reroll</small>
+      </button>
+    </section>
+
+    <button class="btn lock-ship" id="lockShipBtn" type="button" hidden>
+      <span>Lock ship in</span>
+    </button>
+  </div>
+
+  <section class="dev-console" id="devConsole" aria-label="Developer console">
+    <div class="dev-head">
+      <span class="dev-title">dev_console</span>
+      <span class="dev-state" id="devState">off</span>
+      <button class="dev-power" id="devToggle" type="button" aria-pressed="false" aria-label="Toggle developer console">
+        <span class="dev-knob"></span>
+      </button>
+    </div>
+
+    <div class="dev-body" id="devBody" hidden>
+      <label class="dev-row">
+        <span class="dev-label">displacement <b id="devDisplacementValue">2.5</b></span>
+        <input id="devDisplacement" type="range" min="0" max="10" step="0.1" value="2.5" />
+      </label>
+      <label class="dev-row">
+        <span class="dev-label">texture opacity <b id="devOpacityValue">0.62</b></span>
+        <input id="devOpacity" type="range" min="0" max="1" step="0.01" value="0.62" />
+      </label>
+      <button class="dev-lock" id="devLock" type="button" aria-pressed="false">Lock in values</button>
+      <p class="dev-readout" id="devLocked">held · —</p>
+      <p class="dev-readout" id="devPath">path · —</p>
+      <p class="dev-readout" id="devJoints">joints saved · 0</p>
+    </div>
+  </section>
+
+  <aside class="joint-preview" id="jointMini" aria-label="Saved joint mesh" hidden>
+    <canvas id="jointMiniCanvas"></canvas>
+    <div class="joint-preview-meta">
+      <span class="joint-preview-kicker">joint saved</span>
+      <span class="joint-preview-name" id="jointMiniName">—</span>
+      <span class="joint-preview-legend">
+        <i class="joint-dot entry"></i>entry
+        <i class="joint-dot heart"></i>heart
+      </span>
+    </div>
+  </aside>
+
+  <p class="hint" id="hint">drag to orbit · scroll to zoom · click an entry point</p>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

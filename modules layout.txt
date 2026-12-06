@@ -1,0 +1,107 @@
+MODULES LAYOUT
+==============
+
+Project: Hive finder / ship yard / flight
+Last updated: 2026-12-06
+
+
+1. WHERE EVERYTHING SITS
+------------------------
+
+index.html
+  Shell markup only: canvas, the two menus (hive finder, ship yard), the
+  dev_console, the saved-joint preview card and the teleport banner. No logic.
+
+styles.css
+  Shell styling for every element above, including the deep blue-black page
+  background and the teleport banner.
+
+app.js                                     (client, runs first)
+  App shell. Owns the renderer, the scene, the camera and the orbit controls,
+  mounts the selection module, and runs the stage after it ("flight"):
+  black scene, starfield, ship controller, the teleport banner and the 11
+  debris cubes scattered around the hull. Also owns the single frame loop.
+
+dungeonShipSelectionScreen.js               (client module)
+  Module: "dungeon and ship selection screen".
+  Owns the whole pre-flight screen:
+    - the 50 km mother sphere, its textures and the dev_console surface
+      controls (displacement, texture opacity, lock-in),
+    - hive generation (seeds, children, grandchildren, links, entries),
+    - entry picking, the 3-5 child route, x-ray emphasis,
+    - "Lock in": saves the route's children, links, grandchildren and their
+      tubes as one joint mesh, plus an independent copy of it,
+    - the ship-yard menu: class A/B/C hulls, reroll, and the spinning joint
+      preview in the corner,
+    - "Lock ship in", which hands the finished record to the next module.
+  It renders into the scene/camera/controls it is given; it touches no network
+  and stores nothing, so it can stay on the client.
+
+geometry.js        hive generation maths (seeds, growth, entries, path, connectors)
+tubes.js           link-tube building and clipping against the spheres
+jointMesh.js       merges many pieces into one vertex-coloured mesh
+motherSphere.js    the displaced, textured mother surface
+names.js           hive / ship name generators
+ship.js            hull specs, hull build, hitbox build
+shipController.js  WASD thrust + roll for the flown hull
+
+FUTURE MODULES
+  The selection module runs on the client. Anything added after it that needs
+  authoritative state (teleporting, persistence, other players) should run on a
+  server and consume the same record described below; it must not reach into
+  the selection module's internals.
+
+
+2. MODULE BOUNDARY
+------------------
+
+app.js creates the module with:
+
+  const screen = createDungeonShipSelectionScreen({
+    scene, camera, controls, renderer, labelRenderer,
+    onShipLocked: (selection) => { ... },   // called by "Lock ship in"
+  });
+
+and drives it with:
+
+  screen.start()               build the first hive, dev_console at default
+  screen.update(now, dt)       one frame of the selection screen
+  screen.renderOnce(now)       one draw (console change, tab return, resize)
+  screen.resize()              re-measure the corner preview
+  screen.pointerDown/Up/Move(event)   forward raw pointer input
+  screen.getSelection()        read the record at any time
+  screen.hidePreview()         remove the corner joint preview
+
+The module never imports app.js and never touches the flight scene.
+
+
+3. THE RECORD IT SERVES  (screen.getSelection() / onShipLocked(selection))
+--------------------------------------------------------------------------
+
+  {
+    hiveName:      string,               // e.g. "GALE MOOR 5471"
+    entryPoint:    { x, y, z } | null,   // picked entry co-ordinates (km)
+
+    savedMesh:     THREE.Mesh | null,    // the locked joint mesh, built and
+                                         //   kept by this module
+    savedMeshCopy: THREE.Mesh | null,    // independent clone (own geometry and
+                                         //   material) — safe to move, fade or
+                                         //   dispose in the next module
+
+    shipName:      string | null,        // e.g. "GILDED TALON 99"
+    shipClass:     "A" | "B" | "C" | null,
+    shipSpeed:     number | null,        // km/s
+    shipShield:    number | null,        // MJ
+
+    shipMesh:      THREE.Group | null,   // the hull, recentred inside the hitbox
+    shipHitbox:    THREE.Mesh | null,    // invisible box enclosing the hull;
+                                         //   the body that gets flown
+  }
+
+Notes for consumers:
+  - entryPoint is in the same world space as the hive (km, mother radius 50).
+  - savedMesh carries baked vertex colours: white-ish hive colours plus the
+    route's blue → red. savedMeshCopy is what the yard preview displays.
+  - shipMesh is parented to shipHitbox. Reparent the hitbox to keep both.
+  - Values are null until the matching step is done: savedMesh* after "Lock in",
+    ship* after a hull has been rolled, all of it after "Lock ship in".
