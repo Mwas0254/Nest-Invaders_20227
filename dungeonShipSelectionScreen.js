@@ -8,7 +8,8 @@
  * It renders into the scene, camera and controls it is given, and it hands the
  * next module one flat record through `getSelection()` — hive name, entry
  * point, the saved joint mesh and its copy, the ship's name / class / speed /
- * shield, its mesh and its hitbox.
+ * shield, its mesh and its hitbox, and the hull's own forward axis and size so
+ * the next module can aim and frame it.
  *
  * Nothing here reaches the network or stores anything: it is a client module.
  */
@@ -46,6 +47,23 @@ const PATH_MAX_CHILDREN = 5;
 const PATH_BLUE = new THREE.Color(0x2f7bff);
 const PATH_RED = new THREE.Color(0xff3b30);
 
+/**
+ * The hull's control envelope. It travels with the record as `shipControl`, so
+ * every stage that flies the ship — the flight screen and the level builder —
+ * builds its controller from the same numbers and the ship handles identically.
+ */
+const SHIP_CONTROL = Object.freeze({
+  /* the hull's nose in its own space (+X for every yard hull) */
+  forwardAxis: Object.freeze({ x: 1, y: 0, z: 0 }),
+  /* the hull mesh rolls about its own X while strafing */
+  rollAxis: 'x',
+  acceleration: 80,
+  damping: 0.96,
+  turnSpeed: 3.5,
+  bankAngle: 0.4,
+  speedMultiplier: 1,
+});
+
 /* The heart — the innermost child — burns red in x-ray. */
 const HEART_RED = new THREE.Color(0xff3b30);
 const HEART_EMBER = new THREE.Color(0x8e1208);
@@ -78,6 +96,7 @@ export function createDungeonShipSelectionScreen({
   renderer,
   labelRenderer,
   onShipLocked = () => {},
+  onSpeedChange = () => {},
 }) {
   /* ---------------------------------------------------------------- *
    *  Scene content owned by this screen
@@ -200,10 +219,15 @@ export function createDungeonShipSelectionScreen({
     devToggle: document.getElementById('devToggle'),
     devBody: document.getElementById('devBody'),
     devState: document.getElementById('devState'),
+    devRowDisplacement: document.getElementById('devRowDisplacement'),
+    devRowOpacity: document.getElementById('devRowOpacity'),
+    devRowSpeed: document.getElementById('devRowSpeed'),
     devDisplacement: document.getElementById('devDisplacement'),
     devDisplacementValue: document.getElementById('devDisplacementValue'),
     devOpacity: document.getElementById('devOpacity'),
     devOpacityValue: document.getElementById('devOpacityValue'),
+    devSpeed: document.getElementById('devSpeed'),
+    devSpeedValue: document.getElementById('devSpeedValue'),
     devPath: document.getElementById('devPath'),
     devJoints: document.getElementById('devJoints'),
     devLock: document.getElementById('devLock'),
@@ -239,6 +263,7 @@ export function createDungeonShipSelectionScreen({
   let shipSpec = null;
   let shipModel = null;
   let shipHitbox = null;
+  let shipSize = null;
   let shipClassIndex = -1;
 
   const raycaster = new THREE.Raycaster();
@@ -614,13 +639,27 @@ export function createDungeonShipSelectionScreen({
     enabled: false,
     displacement: DEV_DEFAULT_DISPLACEMENT,
     opacity: DEV_DEFAULT_OPACITY,
-    locked: null, // { displacement, opacity } while the pair is held
+    speed: 1,
+    locked: null, // { displacement, opacity, speed } while the values are held
   };
+
+  /* Which stage the console serves: 'selection' (hive + yard), 'flight' or
+     'level'. The displacement/opacity rows act on the hive surface, so they
+     show only in the selection stage; the ship speed row is only needed in
+     flight and in the level. */
+  let devStage = 'selection';
 
   const baseDisplacement = () =>
     dev.locked ? dev.locked.displacement : dev.enabled ? dev.displacement : DEV_DEFAULT_DISPLACEMENT;
   const baseOpacity = () =>
     dev.locked ? dev.locked.opacity : dev.enabled ? dev.opacity : DEV_DEFAULT_OPACITY;
+  const baseSpeed = () =>
+    dev.locked ? dev.locked.speed : dev.enabled ? dev.speed : 1;
+
+  /** The ship-speed multiplier this screen hands to the flight and the level. */
+  function getSpeedMultiplier() {
+    return baseSpeed();
+  }
 
   function applyDev() {
     const scale = baseDisplacement();
@@ -632,22 +671,41 @@ export function createDungeonShipSelectionScreen({
     ui.devDisplacementValue.textContent = dev.displacement.toFixed(2);
     ui.devOpacity.value = String(dev.opacity);
     ui.devOpacityValue.textContent = dev.opacity.toFixed(2);
+    ui.devSpeed.value = String(dev.speed);
+    ui.devSpeedValue.textContent = `${dev.speed.toFixed(2)}×`;
 
     ui.devLock.setAttribute('aria-pressed', String(Boolean(dev.locked)));
     ui.devLock.textContent = dev.locked ? 'Locked in' : 'Lock in values';
     ui.devLocked.textContent = dev.locked
-      ? `held · ${dev.locked.displacement.toFixed(2)} / ${dev.locked.opacity.toFixed(2)}`
+      ? `held · ${dev.locked.displacement.toFixed(2)} / ${dev.locked.opacity.toFixed(2)} / ${dev.locked.speed.toFixed(2)}×`
       : 'held · —';
 
-    renderScene(performance.now());
+    /* The ship's speed stat follows the effective multiplier. */
+    if (shipSpec && ui.shipSpeed) {
+      ui.shipSpeed.textContent = `${Math.round(shipSpec.speed * baseSpeed())} km/s`;
+    }
+    onSpeedChange(baseSpeed());
+
+    if (devStage === 'selection') renderScene(performance.now());
   }
 
-  /* Locking snapshots the pair; moving a slider afterwards changes the held pair
-     too, so the surface always shows what the console last set. */
+  /** Switch the console to the given stage: 'selection' | 'flight' | 'level'. */
+  function setStage(stage) {
+    devStage = stage === 'flight' ? 'flight' : stage === 'level' ? 'level' : 'selection';
+    const onShip = devStage !== 'selection';
+    if (ui.devRowDisplacement) ui.devRowDisplacement.hidden = onShip;
+    if (ui.devRowOpacity) ui.devRowOpacity.hidden = onShip;
+    if (ui.devRowSpeed) ui.devRowSpeed.hidden = !onShip;
+    ui.devConsole.classList.toggle('ship-only', onShip);
+    applyDev();
+  }
+
+  /* Locking snapshots the values; moving a slider afterwards changes the held
+     values too, so the surface and the ship always show the console's last set. */
   function toggleDevLock() {
     dev.locked = dev.locked
       ? null
-      : { displacement: dev.displacement, opacity: dev.opacity };
+      : { displacement: dev.displacement, opacity: dev.opacity, speed: dev.speed };
     applyDev();
   }
 
@@ -656,13 +714,15 @@ export function createDungeonShipSelectionScreen({
     if (on && dev.locked) {
       dev.displacement = dev.locked.displacement;
       dev.opacity = dev.locked.opacity;
+      dev.speed = dev.locked.speed;
     }
     ui.devToggle.setAttribute('aria-pressed', String(on));
     ui.devConsole.classList.toggle('on', on);
     ui.devBody.hidden = !on;
     ui.devState.textContent = on ? 'live' : 'off';
-    ui.devDisplacement.disabled = !on;
-    ui.devOpacity.disabled = !on;
+    ui.devDisplacement.disabled = !on || devStage !== 'selection';
+    ui.devOpacity.disabled = !on || devStage !== 'selection';
+    ui.devSpeed.disabled = !on || devStage === 'selection';
     applyDev();
   }
 
@@ -889,9 +949,11 @@ export function createDungeonShipSelectionScreen({
     pieces.push({ geometry: path.tubeGeo });
 
     /* 3. the grandchildren of those children and their own tubes */
-    const onPath = new Set(
-      path.chain.filter((node) => !node.spawned).map((node) => node.index),
-    );
+    /* Route child index → its position along the route (chain index). */
+    const onPath = new Map();
+    path.chain.forEach((node, i) => {
+      if (!node.spawned) onPath.set(node.index, i);
+    });
 
     current.buds.forEach((bud) => {
       if (!onPath.has(bud.parent)) return;
@@ -937,6 +999,18 @@ export function createDungeonShipSelectionScreen({
     );
     copy.name = `${mesh.name}-copy`;
 
+    /* The grandchildren that hang off the route's children, as simple spheres. */
+    const grandchildren = current.buds
+      .filter((bud) => onPath.has(bud.parent))
+      .map((bud) => ({
+        x: bud.x,
+        y: bud.y,
+        z: bud.z,
+        r: bud.r,
+        /* Index of the route child this bud hangs from (chain order). */
+        parent: onPath.get(bud.parent),
+      }));
+
     const head = path.chain[0].pos;
     const tail = path.chain[path.chain.length - 1].pos;
 
@@ -949,6 +1023,17 @@ export function createDungeonShipSelectionScreen({
       entry: { x: head.x, y: head.y, z: head.z },
       heart: { x: tail.x, y: tail.y, z: tail.z },
       route: path.chain.map((node) => ({ x: node.pos.x, y: node.pos.y, z: node.pos.z })),
+      /* The route's child spheres as { centre, radius } — the starting points
+         for whatever builds the level inside them. */
+      children: path.chain.map((node) => ({
+        x: node.pos.x,
+        y: node.pos.y,
+        z: node.pos.z,
+        r: node.r,
+      })),
+      /* The route's grandchild spheres (buds on the route's children), in the
+         same baked space, so the level can build and spawn inside them too. */
+      grandchildren,
     };
 
     savedJoints.push(joint);
@@ -1383,40 +1468,52 @@ export function createDungeonShipSelectionScreen({
    *  Ship yard
    * ---------------------------------------------------------------- */
 
+  /* Bumped on every roll, so a slow model load from an old roll is dropped. */
+  let rollToken = 0;
+
   function disposeShip() {
+    rollToken += 1;
     if (shipHitbox) {
       shipRoot.remove(shipHitbox);
       shipHitbox.geometry?.dispose();
       shipHitbox.material?.dispose();
       shipHitbox = null;
     }
-    if (!shipModel) return;
-    shipModel.traverse((o) => {
-      if (o.geometry) o.geometry.dispose();
-      if (o.material) {
-        const mats = Array.isArray(o.material) ? o.material : [o.material];
-        for (const m of mats) m.dispose();
-      }
-    });
+    shipSize = null;
+    /* The visible hull shares the cached model geometries and materials with
+       other rolls, so it is only detached, never disposed. */
+    shipModel?.removeFromParent();
     shipModel = null;
   }
 
   /** Cycle the class A → B → C and roll a fresh hull for it. */
-  function rollShip() {
+  async function rollShip() {
     shipClassIndex = (shipClassIndex + 1) % SHIP_CLASSES.length;
     disposeShip();
+    const token = rollToken;
 
-    shipSpec = rollShipSpec(SHIP_CLASSES[shipClassIndex]);
-    shipModel = buildShip(shipSpec);
+    const spec = rollShipSpec(SHIP_CLASSES[shipClassIndex]);
+    let model;
+    try {
+      model = await buildShip(spec);
+    } catch (err) {
+      console.warn('[ship yard] ship model failed to load', err);
+      return;
+    }
+    if (token !== rollToken) return;
+
+    shipSpec = spec;
+    shipModel = model;
 
     const bounds = new THREE.Box3().setFromObject(shipModel);
+    shipSize = bounds.getSize(new THREE.Vector3());
     shipHitbox = buildShipHitbox(shipModel, bounds);
     shipRoot.add(shipHitbox);
 
     ui.shipClass.textContent = shipSpec.cls;
     ui.shipClassBadge.textContent = `CLASS ${shipSpec.cls}`;
     ui.shipName.textContent = shipSpec.name;
-    ui.shipSpeed.textContent = `${shipSpec.speed} km/s`;
+    ui.shipSpeed.textContent = `${Math.round(shipSpec.speed * baseSpeed())} km/s`;
     ui.shipShield.textContent = `${shipSpec.shield} MJ`;
   }
 
@@ -1427,12 +1524,27 @@ export function createDungeonShipSelectionScreen({
       entryPoint: currentJoint ? { ...currentJoint.entry } : null,
       savedMesh: currentJoint?.mesh ?? null,
       savedMeshCopy: currentJoint?.copy ?? null,
+      childCenters: currentJoint?.children ?? [],
+      grandchildCenters: currentJoint?.grandchildren ?? [],
       shipName: shipSpec?.name ?? null,
       shipClass: shipSpec?.cls ?? null,
-      shipSpeed: shipSpec?.speed ?? null,
+      shipSpeed: shipSpec ? Math.round(shipSpec.speed * baseSpeed()) : null,
       shipShield: shipSpec?.shield ?? null,
+      shipCargoCapacity: shipSpec?.cargoCapacity ?? null,
       shipMesh: shipModel,
       shipHitbox,
+      /* The hull's nose is +X in the yard, and this is the box that encloses
+         the whole model — the next module aims and frames it from these. */
+      shipForward: { x: 1, y: 0, z: 0 },
+      shipSize: shipSize ? { x: shipSize.x, y: shipSize.y, z: shipSize.z } : null,
+      /* How this hull is flown: thrust, drift, turn and bank. A fresh object
+         every call, so a consumer may keep or edit it freely. */
+      shipControl: {
+        ...SHIP_CONTROL,
+        speedMultiplier: baseSpeed(),
+        forwardAxis: { ...SHIP_CONTROL.forwardAxis },
+      },
+      shipSpeedMultiplier: baseSpeed(),
     };
   }
 
@@ -1646,6 +1758,11 @@ export function createDungeonShipSelectionScreen({
     if (dev.locked) dev.locked.opacity = dev.opacity;
     applyDev();
   });
+  ui.devSpeed.addEventListener('input', (event) => {
+    dev.speed = Number(event.target.value);
+    if (dev.locked) dev.locked.speed = dev.speed;
+    applyDev();
+  });
 
   ui.jointMini.addEventListener('pointerenter', () => { mini.hover = true; });
   ui.jointMini.addEventListener('pointerleave', () => { mini.hover = false; });
@@ -1675,6 +1792,7 @@ export function createDungeonShipSelectionScreen({
   return {
     /** First hive, dev console at its default. */
     start() {
+      setStage('selection');
       setDevEnabled(false);
       buildGeneration();
     },
@@ -1716,7 +1834,18 @@ export function createDungeonShipSelectionScreen({
     /** The record the next modules consume. */
     getSelection,
 
+    /** The locked (or live) ship speed multiplier from the dev console. */
+    getSpeedMultiplier,
+
+    /** Which stage the dev console serves: 'selection' | 'flight' | 'level'. */
+    setStage,
+
     /** The corner preview, in case the next module wants it gone. */
     hidePreview: hideJointMini,
+
+    /** Back to the hive select screen after a mission is aborted. */
+    returnToHive() {
+      if (mode === 'yard') leaveYard();
+    },
   };
 }

@@ -1,0 +1,2314 @@
+/**
+ * Module: level builder  (runs on the client)
+ * ------------------------------------------------------------------
+ * Consumes the record the dungeon and ship selection screen hands on and turns
+ * it into a playable level:
+ *
+ *   { hiveName, entryPoint, savedMesh,
+ *     shipName, shipClass, shipSpeed, shipShield, shipMesh, shipHitbox,
+ *     shipForward, shipSize, shipControl, childCenters }
+ *
+ * It builds a fresh black scene, spawns the saved joint mesh at its centre, and
+ * then runs the cave interior builder once per child and grandchild sphere,
+ * using the centre of each sphere as the centre of its own enclosed cavern.
+ *
+ * SCALE. The hive is baked in kilometres while the yard's hull is model-sized,
+ * so the level meshes are scaled off the hull instead of shrinking the ship:
+ * the sphere the ship spawns in (child or grandchild) is scaled so its cavern
+ * volume is `DUNGEON_TO_SHIP_VOLUME` (26,509) times the hull's volume. Every
+ * other sphere and the saved mesh scale with it. The hull itself always keeps
+ * scale 1, so in the level the ship is a real object between real walls.
+ *
+ * CAMERA LENS. The level camera is a 24 mm lens on a full-frame 36 mm sensor;
+ * Three.js derives the field of view from the focal length.
+ *
+ * PILOTING. The record's `shipControl` envelope — the same numbers the flight
+ * screen flies with — builds this level's ShipController, so W A S D thrust,
+ * drift, turn and bank behave identically in the cave.
+ *
+ * WALLS. The ship and camera detect the real rock meshes. The ship keeps the
+ * max zoom-in distance off every wall. The camera pulls in to a wall instead
+ * of clipping through it, down to the max zoom-in distance, and the ship stops
+ * moving toward a wall when the camera reaches that limit.
+ *
+ * The module owns no renderer: it draws through the one it is given, and it is
+ * driven by the app shell with `load`, `update`, `render`, `resize` and
+ * `dispose`.
+ */
+
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from './vendor/jsm/loaders/GLTFLoader.js';
+import {
+  buildCaveInterior,
+  disposeCaveInterior,
+  hashSeed,
+  seededRandom,
+} from './caveInteriorBuilder.js';
+import { ShipController } from './shipController.js';
+import { Drone, Mine, Soldier, loadEnemyTemplates } from './enemies.js';
+import { buildDebrisPiecePool } from './ship.js';
+
+/**
+ * In-game camera lens: 24 mm focal length on a full-frame 36 mm wide sensor.
+ * Three.js derives the vertical FOV from these numbers; at 16:9 the horizontal
+ * view is about 74°.
+ */
+const CAMERA_FOCAL_LENGTH_MM = 24;
+const CAMERA_FILM_GAUGE_MM = 36;
+
+/**
+ * Spawn-dungeon volume : ship volume = 26,509 : 1. The level is scaled so the
+ * sphere room the ship spawns in (child or grandchild) is 26,509 times the
+ * hull's bounding-box volume (about 29.82× the hull in each linear direction).
+ */
+const DUNGEON_TO_SHIP_VOLUME = 26509;
+
+/**
+ * Third-person camera framing. The camera starts behind, above and slightly
+ * to the side of the stern, at a distance of this many hull bounding radii,
+ * so every ship fills the same part of the 24 mm view.
+ */
+const CAMERA_DISTANCE_HULL_RADII = 6;
+const CAMERA_UP_OFFSET = 0.5;
+const CAMERA_SIDE_OFFSET = 0.18;
+/* Sideways shift of camera and target, in hull radii; moves the ship left. */
+const CAMERA_SIDE_SHIFT = 0.56;
+/* Zoom limits sit 20% either side of the camera-to-ship distance. */
+const CAMERA_ZOOM_FRACTION = 0.2;
+/* Gap the camera keeps off the rock when it is pulled in by a wall. */
+const CAMERA_WALL_SKIN_FRACTION = 0.05;
+
+/**
+ * Dungeon core: a model dropped at the very centre of the cavern the ship
+ * spawns in. It is fitted to `CORE_DIAMETER_HULL_RADII` hull bounding radii,
+ * then scaled up by `CORE_MODEL_SCALE` (5), so its largest side is 12 hull
+ * bounding radii in every spawn room.
+ */
+const CORE_MODEL_FILE = '3dmodels/core_1.glb';
+const CORE_MODEL_SCALE = 5;
+const CORE_DIAMETER_HULL_RADII = 2.4;
+
+/* Green halo sprite texture used by the intact-hull debris glow. */
+const ORBIT_GLOW_COLOR = 0x39ff8f;
+
+/* Ways the ship probes rock around a candidate spawn point. */
+const WALL_TEST_DIRS = [
+  [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+  [1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1],
+  [-1, 1, 1], [-1, 1, -1], [-1, -1, 1], [-1, -1, -1],
+].map((d) => new THREE.Vector3(d[0], d[1], d[2]).normalize());
+
+/* Debris orbits: 9 tilted circles around the core, each holding 1–3 pieces
+   cut from the ship models (hull, hull section, engine mount, lone engine). */
+const DEBRIS_ORBIT_COUNT = 9;
+const DEBRIS_PER_ORBIT_MIN = 1;
+const DEBRIS_PER_ORBIT_MAX = 3;
+const DEBRIS_ORBIT_SPEED_MIN = 0.018;
+const DEBRIS_ORBIT_SPEED_MAX = 0.04;
+const DEBRIS_TUMBLE_SPEED_MIN = 0.08;
+const DEBRIS_TUMBLE_SPEED_MAX = 0.22;
+const DEBRIS_GLOW_COLOR = 0x39ff8f;
+const DEBRIS_GLOW_DIAMETER_FACTOR = 2.8;
+/* Debris orbits prefer the middle of the core-to-wall annulus, leaving room
+   for the flock envelope around each debris mesh. */
+const DEBRIS_ORBIT_RADIUS_JITTER = 0.04;
+const DEBRIS_ORBIT_OUTER_FRACTION = 0.97;
+/* Piece size as a fraction of hull radius, by debris type. */
+const DEBRIS_SIZE_BY_TYPE = {
+  ship: [0.7, 1.05],
+  hull: [0.5, 0.75],
+  'hull-section': [0.25, 0.42],
+  'engine-mount': [0.22, 0.36],
+  engine: [0.18, 0.3],
+};
+/* A single debris piece with at least this health may anchor a flock when no
+   intact ship or intact hull is left. */
+const FLOCK_GOOD_HEALTH = 70;
+
+/* Enemy flocks: 3 flocks, each exactly 20 mines + 15 drones + 5 soldiers.
+   Three soldiers stay between the debris and the mines; two orbit farther out. */
+const ENEMY_FLOCK_COUNT = 3;
+const FLOCK_MINES = 20;
+const FLOCK_DRONES = 15;
+const FLOCK_INNER_SOLDIERS = 3;
+const FLOCK_OUTER_SOLDIERS = 2;
+const FLOCK_MINE_RADIUS = 100;
+const FLOCK_OUTER_SOLDIER_RADIUS = 120;
+const ENEMY_COUNT = ENEMY_FLOCK_COUNT
+  * (FLOCK_MINES + FLOCK_DRONES + FLOCK_INNER_SOLDIERS + FLOCK_OUTER_SOLDIERS);
+/* Drones leaving their flock for the core at any one time, per flock. */
+const FLOCK_WANDER_DRONES = 2;
+
+/* Enemies and radar. */
+const RADAR_PERIOD = 5;
+const RADAR_RANGE_SHIP_LENGTHS = 1.5;
+const RADAR_OPACITY = 0.42;
+const RADAR_COLOR = 0x39ff8f;
+/* Enemy drift skips rock raycasts far inside the cave's free sphere. Near the
+   edge each enemy probes the real rock at most once per interval. */
+const ENEMY_CAVE_MARGIN = 0.5;
+const ENEMY_PROBE_INTERVAL = 0.25;
+
+/* Chamber link markers. Colours mirror the hive selector screen: route child
+   links run blue → red, grandchild links are purple. Each link is a glowing
+   column that starts on the cavern wall where the link meets it and points
+   inward at the dungeon centre: brightest at the wall base, transparent at
+   the tip. */
+const PATH_BLUE = new THREE.Color(0x2f7bff);
+const PATH_RED = new THREE.Color(0xff3b30);
+const GRAND_LINK_COLOR = new THREE.Color(0xb070ff);
+/* World-space size of a link column (meters). */
+const LINK_BEAM_RADIUS = 30;
+const LINK_BEAM_MAX_HEIGHT = 100;
+const LINK_WALL_OFFSET = 0.35;
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const linkBeamGeometry = new THREE.CylinderGeometry(1, 1, 1, 20, 1, true);
+
+const clamp01 = (n) => Math.min(1, Math.max(0, n));
+const routeColor = (t) => PATH_BLUE.clone().lerp(PATH_RED, clamp01(t));
+
+/** Glowing beam material: bright at the cylinder's bottom, clear at the top. */
+function createLinkBeamMaterial(color) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: color.clone() },
+      uPulse: { value: 1 },
+    },
+    vertexShader: `
+      varying float vHeight;
+      void main() {
+        vHeight = position.y + 0.5;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uPulse;
+      varying float vHeight;
+      void main() {
+        float t = clamp(vHeight, 0.0, 1.0);
+        float fade = pow(1.0 - t, 1.8);
+        gl_FragColor = vec4(uColor * (0.75 + 1.15 * fade), fade * uPulse);
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+  });
+}
+
+export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}) {
+  /* ---------------------------------------------------------------- *
+   *  The level's own black scene
+   * ---------------------------------------------------------------- */
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x000000);
+  scene.name = 'level';
+
+  const camera = new THREE.PerspectiveCamera(
+    45,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    60000,
+  );
+  camera.filmGauge = CAMERA_FILM_GAUGE_MM;
+  camera.setFocalLength(CAMERA_FOCAL_LENGTH_MM);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enabled = false;
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.enablePan = false;
+  controls.rotateSpeed = 0.7;
+  controls.zoomSpeed = 0.8;
+
+  /* Dim, cool light: enough to read the rock, never enough to feel bright. */
+  scene.add(new THREE.HemisphereLight(0x5d7896, 0x04060a, 0.42));
+
+  const keyLight = new THREE.DirectionalLight(0xcfe0ff, 0.85);
+  keyLight.position.set(0.4, 1, 0.3);
+  scene.add(keyLight);
+
+  const rimLight = new THREE.DirectionalLight(0x4f7fbf, 0.5);
+  rimLight.position.set(-0.6, -0.5, -0.7);
+  scene.add(rimLight);
+
+  const levelRoot = new THREE.Group();
+  levelRoot.name = 'level-root';
+  scene.add(levelRoot);
+
+  /* Enemies live in world space, outside the scaled level root. */
+  const enemiesGroup = new THREE.Group();
+  enemiesGroup.name = 'enemies';
+  scene.add(enemiesGroup);
+
+  /* Debris orbits around the core, also in world space. */
+  const debrisOrbitsGroup = new THREE.Group();
+  debrisOrbitsGroup.name = 'debris-orbits';
+  scene.add(debrisOrbitsGroup);
+
+  /* The expanding radar sphere, centred on the ship. One-sided so each pixel
+     is blended once, not twice. */
+  const radarMaterial = new THREE.MeshBasicMaterial({
+    color: RADAR_COLOR,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.BackSide,
+    fog: false,
+  });
+  const radarSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), radarMaterial);
+  radarSphere.name = 'radar-pulse';
+  radarSphere.visible = false;
+  scene.add(radarSphere);
+  const _radarOffset = new THREE.Vector3();
+
+  const radar = {
+    active: false,
+    elapsed: 0,
+    progress: 0,
+    radius: 0,
+    maxRadius: 0,
+    sweepId: 0,
+  };
+
+  /* The record's fields, kept as the level's own state. */
+  const level = {
+    hiveName: null,
+    entryPoint: null,
+    savedMesh: null,
+    shipName: null,
+    shipClass: null,
+    shipSpeed: null,
+    shipSpeedMultiplier: 1,
+    shipShield: null,
+    shipMesh: null,
+    shipHitbox: null,
+    shipForward: new THREE.Vector3(1, 0, 0),
+    shipSize: null,
+    shipControl: null,
+    childCenters: [],
+    grandchildCenters: [],
+    caves: [],
+    /* Rock meshes per cavern and their world bounds, for wall detection. */
+    wallCaves: [],
+    /* Ship keeps this distance (the max zoom-in distance) off every wall. */
+    shipClearance: 0,
+    wallSkin: 0,
+    /* The core model at the centre of the spawn cavern. */
+    core: null,
+    coreRadius: 0,
+    /* Emissive core materials, pulsed around their base intensity. */
+    coreGlow: [],
+    corePulseTime: 0,
+    /* Enemies in the play volume, their flocks, and the radar state. */
+    enemies: [],
+    enemyFlocks: [],
+    /* Debris orbit records and the debris pieces around the core. */
+    debrisOrbits: [],
+    debris: [],
+    /* Chamber links between the route's caverns, and the live markers. */
+    links: [],
+    linkMarkers: { group: null, materials: [], chamberIndex: -1, time: 0 },
+    shipLength: 0,
+    shipHalf: new THREE.Vector3(1, 1, 1),
+    shipCargoCapacity: null,
+    cargo: { capacity: 0, ammo: 0, loot: 0 },
+    turrets: [],
+    shield: null,
+    shieldHealth: 100,
+    bullets: [],
+    explosions: [],
+    firing: false,
+    fireCooldown: 0,
+    shieldFlash: 0,
+    radar,
+    caveChildren: [],
+    caveSeeds: [],
+    spawn: null,
+    spawnSeed: null,
+    levelScale: 1,
+    hullRadius: 0,
+    /* Volumes: hull box (ship), dungeon rooms before scaling (baked) and
+       after scaling (world), and their actual ratio. */
+    volumes: { ship: 0, dungeonBaked: 0, dungeonWorld: 0, ratio: 0 },
+    bounds: new THREE.Sphere(new THREE.Vector3(), 1),
+  };
+
+  /* The hull's pilot: built from the record, attached while the level is up. */
+  let pilot = null;
+  /* World centre of the spawn cavern, cached when enemies spawn. */
+  let enemyCoreCenter = null;
+
+  /* ---------------------------------------------------------------- *
+   *  Loading the record
+   * ---------------------------------------------------------------- */
+
+  function reportSeeds() {
+    const seeds = level.caveSeeds;
+    const readout = document.getElementById('devSeeds');
+    if (readout) {
+      readout.textContent = seeds.length
+        ? `cave seeds · ${seeds.map((s, i) => `C${i + 1} ${s}`).join(' · ')}`
+        : 'cave seeds · —';
+    }
+    if (seeds.length) console.info('[level builder] cave seeds', seeds);
+    return seeds;
+  }
+
+  function load(selection, options) {
+    return buildLevel(selection, options);
+  }
+
+  /** Let the browser paint the load bar before the next heavy step. */
+  function nextPaint() {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish);
+      setTimeout(finish, 60);
+    });
+  }
+
+  /** Drop everything a previous build left behind. */
+  function resetLevel() {
+    if (pilot) {
+      pilot.detach();
+      pilot = null;
+    }
+    level.shipHitbox?.removeFromParent();
+
+    for (const cave of level.caves) disposeCaveInterior(cave);
+    level.caves = [];
+    level.wallCaves = [];
+    level.shipClearance = 0;
+    level.wallSkin = 0;
+    for (const enemy of level.enemies) enemy.dispose();
+    level.enemies = [];
+    level.enemyFlocks = [];
+    enemiesGroup.clear();
+    clearDebrisOrbits();
+    clearLinkMarkers();
+    level.links = [];
+    level.linkMarkers.chamberIndex = -1;
+    level.linkMarkers.time = 0;
+    enemyCoreCenter = null;
+    radar.active = false;
+    radar.elapsed = 0;
+    radar.progress = 0;
+    radar.radius = 0;
+    radar.maxRadius = 0;
+    radar.sweepId = 0;
+    radarSphere.visible = false;
+    radarSphere.scale.setScalar(1);
+    radarMaterial.opacity = 0;
+    level.coreRadius = 0;
+    level.coreGlow = [];
+    level.corePulseTime = 0;
+    level.shipLength = 0;
+    level.shipHalf.set(1, 1, 1);
+    /* Clear bullets, explosions, shield and turrets from the previous build. */
+    for (const b of level.bullets) b.line?.removeFromParent?.();
+    level.bullets = [];
+    for (const e of level.explosions) e.group?.removeFromParent?.();
+    level.explosions = [];
+    level.shield?.removeFromParent?.();
+    level.shield = null;
+    level.turrets = [];
+    level.firing = false;
+    level.fireCooldown = 0;
+    level.shieldFlash = 0;
+    level.cargo = { capacity: 0, ammo: 0, loot: 0 };
+    level.core?.removeFromParent();
+    level.core?.traverse((node) => {
+      node.geometry?.dispose?.();
+      const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
+      for (const mat of mats) {
+        for (const value of Object.values(mat)) {
+          if (value && value.isTexture) value.dispose();
+        }
+        mat.dispose?.();
+      }
+    });
+    level.core = null;
+    level.caveChildren = [];
+    level.grandchildCenters = [];
+    level.caveSeeds = [];
+    level.spawn = null;
+    level.spawnSeed = null;
+    level.levelScale = 1;
+    level.hullRadius = 0;
+    level.shipSpeedMultiplier = 1;
+    level.volumes = { ship: 0, dungeonBaked: 0, dungeonWorld: 0, ratio: 0 };
+    levelRoot.clear();
+    levelRoot.scale.setScalar(1);
+    levelRoot.position.set(0, 0, 0);
+
+    controls.enabled = false;
+    scene.fog = null;
+  }
+
+  /**
+   * Build the level from the record. The work is split into stages with a frame
+   * between each one, and `onProgress(percent, note)` is called as it goes, so
+   * the flight screen's load bar can follow along: the record and the saved
+   * mesh first, then one cave per child, then the scaling, the hull's spawn and
+   * its pilot.
+   */
+  async function buildLevel(selection, { onProgress } = {}) {
+    if (!selection) return null;
+
+    const report = (pct, note) => {
+      if (typeof onProgress !== 'function') return;
+      onProgress(Math.max(0, Math.min(100, Math.round(pct))), note);
+    };
+
+    report(0, 'clearing stage');
+    await nextPaint();
+
+    resetLevel();
+
+    level.hiveName = selection.hiveName ?? null;
+    level.entryPoint = selection.entryPoint ? { ...selection.entryPoint } : null;
+    level.savedMesh = selection.savedMesh ?? null;
+    level.shipName = selection.shipName ?? null;
+    level.shipClass = selection.shipClass ?? null;
+    level.shipSpeed = selection.shipSpeed ?? null;
+    level.shipSpeedMultiplier = Number.isFinite(Number(selection.shipSpeedMultiplier))
+      ? Math.min(5, Math.max(0.1, Number(selection.shipSpeedMultiplier)))
+      : 1;
+    level.shipShield = selection.shipShield ?? null;
+    level.shipCargoCapacity = selection.shipCargoCapacity ?? null;
+    level.shipMesh = selection.shipMesh ?? null;
+    level.shipHitbox = selection.shipHitbox ?? null;
+    level.shipForward = selection.shipForward
+      ? new THREE.Vector3(
+          selection.shipForward.x,
+          selection.shipForward.y,
+          selection.shipForward.z,
+        ).normalize()
+      : new THREE.Vector3(1, 0, 0);
+    level.shipSize = selection.shipSize ? { ...selection.shipSize } : null;
+    level.shipControl = selection.shipControl ? { ...selection.shipControl } : null;
+    level.childCenters = Array.isArray(selection.childCenters)
+      ? selection.childCenters.map((c) => ({ x: c.x, y: c.y, z: c.z, r: c.r }))
+      : [];
+    level.grandchildCenters = Array.isArray(selection.grandchildCenters)
+      ? selection.grandchildCenters.map((c) => ({
+          x: c.x,
+          y: c.y,
+          z: c.z,
+          r: c.r,
+          parent: Number.isFinite(c.parent) ? c.parent : null,
+        }))
+      : [];
+
+    report(8, 'record read');
+    await nextPaint();
+
+    /* 1. Spawn the saved joint mesh. Its vertices are baked in the hive's own
+          space, so it is only reparented, never rebuilt. */
+    const mesh = level.savedMesh;
+    let center = new THREE.Vector3();
+    let radius = 1;
+
+    if (mesh) {
+      mesh.removeFromParent();
+      mesh.position.set(0, 0, 0);
+      mesh.quaternion.identity();
+      mesh.scale.setScalar(1);
+      levelRoot.add(mesh);
+
+      if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+      if (mesh.geometry.boundingSphere) {
+        center = mesh.geometry.boundingSphere.center.clone();
+        radius = Math.max(1e-4, mesh.geometry.boundingSphere.radius);
+      } else {
+        const bounds = new THREE.Box3().setFromObject(mesh);
+        bounds.getBoundingSphere(level.bounds);
+        center = level.bounds.center.clone();
+        radius = Math.max(1e-4, level.bounds.radius);
+      }
+    }
+
+    level.bounds.center.copy(center);
+    level.bounds.radius = radius;
+
+    report(16, 'saved mesh');
+    await nextPaint();
+
+    /* 2. Run the cave interior builder once per child and grandchild sphere,
+          centred on that sphere, scaled by its own radius, with its own seed. */
+    const baseSeed = hashSeed(level.hiveName || level.savedMesh?.name || 'level');
+    const anchors = [
+      ...level.childCenters.map((c) => ({ ...c, kind: 'child' })),
+      ...level.grandchildCenters.map((c) => ({ ...c, kind: 'grandchild' })),
+    ].filter((c) => Number.isFinite(c.r) && c.r > 0);
+
+    for (let index = 0; index < anchors.length; index++) {
+      const child = anchors[index];
+      const seed = (baseSeed + Math.imul(index + 1, 0x9e3779b9)) >>> 0;
+      level.caveSeeds.push(seed);
+      const cave = buildCaveInterior({
+        center: { x: child.x, y: child.y, z: child.z },
+        R: child.r,
+        seed,
+      });
+      level.caves.push(cave);
+      level.caveChildren.push(child);
+      levelRoot.add(cave);
+
+      report(16 + ((index + 1) / anchors.length) * 68, `cave ${index + 1}/${anchors.length}`);
+      await nextPaint();
+    }
+
+    /* No child list in the record: still build one cavern around the mesh. */
+    if (!anchors.length) {
+      const seed = (baseSeed ^ 0x9e3779b9) >>> 0;
+      level.caveSeeds.push(seed);
+      const cave = buildCaveInterior({
+        center: { x: center.x, y: center.y, z: center.z },
+        R: radius * 0.55,
+        seed,
+      });
+      level.caves.push(cave);
+      level.caveChildren.push({
+        x: center.x,
+        y: center.y,
+        z: center.z,
+        r: radius * 0.55,
+      });
+      levelRoot.add(cave);
+
+      report(84, 'cave 1/1');
+      await nextPaint();
+    }
+
+    reportSeeds();
+    report(88, 'spawn seed');
+    await nextPaint();
+
+    /* 3. Scale the level off the hull, drop the ship inside a cavern, and hand
+          it the record's controls. */
+    level.spawnSeed = (baseSeed ^ 0x7f4a7c15) >>> 0;
+    const spawn = spawnShip(seededRandom(level.spawnSeed));
+    if (spawn) {
+      console.info('[level builder] ship spawn', spawn);
+      const readout = document.getElementById('devSeeds');
+      if (readout && spawn.caveIndex >= 0) {
+        readout.textContent += ` · ship C${spawn.caveIndex + 1}`;
+      }
+    } else {
+      frameLevel(radius);
+    }
+
+    report(96, spawn ? 'ship spawn' : 'framing level');
+    await nextPaint();
+
+    /* Chamber links: mark every link of the cavern the ship is in. */
+    buildChamberLinks();
+    refreshLinkMarkers();
+
+    /* 4. Drop the core model at the very centre of the spawn cavern. */
+    await placeCore(spawn);
+
+    /* 4b. Nine debris orbits around the core, filled from the ship models. */
+    report(99, 'debris orbits');
+    await nextPaint();
+    await placeDebrisOrbits(spawn);
+
+    /* 5. Load the enemy models, scatter the enemy flocks, start radar. */
+    report(99, 'enemy models');
+    await nextPaint();
+    let enemyTemplates = null;
+    try {
+      enemyTemplates = await loadEnemyTemplates();
+    } catch (err) {
+      console.warn('[level builder] enemy models failed to load; using primitives', err);
+    }
+    spawnEnemies(enemyTemplates);
+    startRadar();
+    report(100, 'ready');
+
+    return level;
+  }
+
+  /** True when rock is closer than `gap` to `point` in any test direction. */
+  function wallWithin(point, gap) {
+    for (const dir of WALL_TEST_DIRS) {
+      if (castWall(point, dir, gap)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Distance from the room's centre (baked units) along `direction` to the
+   * farthest world point that keeps the hull `clearance` off every wall. The
+   * point starts at the free-space edge (`clearRadius`) and steps inward until
+   * it fits, so the hull lands as close to the wall as the rules allow. The
+   * room centre is the entry point, so it always fits when nothing else does.
+   */
+  function wallSpawnRadial(band, direction, clearance) {
+    const centerWorld = levelRoot.localToWorld(band.center.clone());
+    const freeWorld = band.clearRadius * level.levelScale;
+    const point = new THREE.Vector3();
+    const steps = 24;
+    for (let i = 0; i <= steps; i++) {
+      const t = freeWorld * (1 - i / steps);
+      point.copy(centerWorld).addScaledVector(direction, t);
+      if (!wallWithin(point, clearance)) return t / level.levelScale;
+    }
+    return 0;
+  }
+
+  /**
+   * Load the core model and put it at the centre of the cavern the ship
+   * spawned into. The core is never scaled with the level, so it is added to
+   * the scene directly, sized off the hull.
+   */
+  async function placeCore(spawn) {
+    if (!level.spawn) return;
+    const center = spawn?.center
+      ? levelRoot.localToWorld(spawn.center.clone())
+      : (spawn?.position?.clone() ?? new THREE.Vector3());
+    try {
+      const gltf = await new Promise((resolve, reject) => {
+        new GLTFLoader().load(CORE_MODEL_FILE, resolve, undefined, reject);
+      });
+      const model = gltf.scene;
+      model.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(model);
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z);
+      if (!(maxDim > 0)) return;
+      const scale =
+        ((level.hullRadius * CORE_DIAMETER_HULL_RADII) / maxDim) * CORE_MODEL_SCALE;
+      const mid = box.getCenter(new THREE.Vector3());
+
+      /* Recentre on the model's own bounds so its middle sits on the centre. */
+      model.scale.setScalar(scale);
+      model.position.copy(mid).multiplyScalar(-scale);
+
+      const core = new THREE.Group();
+      core.name = 'dungeon-core';
+      core.add(model);
+      core.position.copy(center);
+      scene.add(core);
+      level.core = core;
+      /* Half the core's largest side: the radius enemies keep clear of. */
+      level.coreRadius = (maxDim * scale) / 2;
+
+      /* Collect the glowing (emissive) materials so they can pulse. */
+      const seen = new Set();
+      model.traverse((node) => {
+        const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
+        for (const mat of mats) {
+          if (seen.has(mat) || !mat.emissive) continue;
+          const lit = mat.emissive.r + mat.emissive.g + mat.emissive.b > 0 || Boolean(mat.emissiveMap);
+          if (!lit) continue;
+          seen.add(mat);
+          level.coreGlow.push({
+            material: mat,
+            base: mat.emissiveIntensity ?? 1,
+            phase: level.coreGlow.length * 1.3,
+          });
+        }
+      });
+    } catch (err) {
+      console.warn('[level builder] core model failed to load', err);
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Shared orbit helpers and the green debris glow texture
+   * ---------------------------------------------------------------- */
+
+  const _orbitForward = new THREE.Vector3();
+  const _orbitUp = new THREE.Vector3();
+  const _orbitSide = new THREE.Vector3();
+  const _orbitBasis = new THREE.Matrix4();
+  const _worldUp = new THREE.Vector3(0, 1, 0);
+  const _tumbleStep = new THREE.Quaternion();
+  let orbitGlowMaterial = null;
+
+  /** Shared soft green halo texture, drawn once and used by intact hull debris. */
+  function getOrbitGlowMaterial() {
+    if (orbitGlowMaterial) return orbitGlowMaterial;
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const half = size / 2;
+    const gradient = ctx.createRadialGradient(half, half, 0, half, half, half);
+    gradient.addColorStop(0, 'rgba(190, 255, 220, 0.95)');
+    gradient.addColorStop(0.2, 'rgba(95, 255, 170, 0.62)');
+    gradient.addColorStop(0.45, 'rgba(45, 240, 140, 0.3)');
+    gradient.addColorStop(0.72, 'rgba(20, 150, 85, 0.1)');
+    gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    orbitGlowMaterial = new THREE.SpriteMaterial({
+      map: texture,
+      color: ORBIT_GLOW_COLOR,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+      toneMapped: false,
+    });
+    return orbitGlowMaterial;
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Debris orbits: 9 tilted circles of ship wreckage around the core
+   * ---------------------------------------------------------------- */
+
+  const _cardProjection = new THREE.Vector3();
+  let debrisPulseTime = 0;
+
+  /** Drop every debris piece, its cloned materials, and its info card. */
+  function clearDebrisOrbits() {
+    for (const debris of level.debris) {
+      debris.card?.remove();
+      debris.group.removeFromParent();
+      for (const mat of debris.materials) mat.dispose?.();
+    }
+    debrisOrbitsGroup.clear();
+    level.debris = [];
+    level.debrisOrbits = [];
+    debrisPulseTime = 0;
+    const cardRoot = typeof document !== 'undefined' ? document.getElementById('debrisCards') : null;
+    cardRoot?.replaceChildren();
+  }
+
+  /** A random tilted circle plane: two unit axes u and v in that plane. */
+  function randomOrbitPlane(random) {
+    const normal = new THREE.Vector3(
+      random() * 2 - 1,
+      random() * 2 - 1,
+      random() * 2 - 1,
+    );
+    if (normal.lengthSq() < 1e-4) normal.set(0.3, 1, 0.2);
+    normal.normalize();
+    const ref = Math.abs(normal.y) > 0.9
+      ? new THREE.Vector3(1, 0, 0)
+      : new THREE.Vector3(0, 1, 0);
+    const u = new THREE.Vector3().crossVectors(normal, ref).normalize();
+    const v = new THREE.Vector3().crossVectors(normal, u).normalize();
+    return { u, v };
+  }
+
+  /** Put one debris piece at its orbit angle, then turn it by its own tumble. */
+  function applyDebrisTransform(debris) {
+    const orbit = debris.orbit;
+    const a = orbit.angle + debris.phase;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    debris.group.position
+      .copy(orbit.center)
+      .addScaledVector(orbit.u, orbit.radius * c)
+      .addScaledVector(orbit.v, orbit.radius * s);
+
+    _orbitForward.copy(orbit.u).multiplyScalar(-s).addScaledVector(orbit.v, c);
+    if (orbit.direction < 0) _orbitForward.negate();
+    _orbitForward.normalize();
+
+    _orbitUp.copy(_worldUp).addScaledVector(_orbitForward, -_worldUp.dot(_orbitForward));
+    if (_orbitUp.lengthSq() < 1e-6) _orbitUp.crossVectors(orbit.u, orbit.v);
+    _orbitUp.normalize();
+    _orbitSide.crossVectors(_orbitForward, _orbitUp).normalize();
+    _orbitBasis.makeBasis(_orbitForward, _orbitUp, _orbitSide);
+    debris.group.quaternion.setFromRotationMatrix(_orbitBasis).multiply(debris.tumble);
+  }
+
+  /**
+   * Build one debris piece from a pool entry: clone the mesh, clone its
+   * materials, centre and scale it, and give intact hulls their green glow.
+   */
+  function createDebrisPiece(entry, orbit, phase, random, id, cardRoot) {
+    const group = new THREE.Group();
+    const body = new THREE.Group();
+    body.name = 'debris-body';
+    group.add(body);
+
+    const model = entry.make();
+    body.add(model);
+
+    const materials = [];
+    const glowMaterials = [];
+    const isIntactHull = Boolean(entry.intactHull);
+    const isIntactShip = Boolean(entry.intactShip);
+    const displayName = entry.shipName ?? entry.label;
+    const cloneMaterial = (source) => {
+      const copy = source.clone();
+      materials.push(copy);
+      if (isIntactHull && copy.emissive?.isColor) {
+        copy.emissive.setHex(DEBRIS_GLOW_COLOR);
+        copy.emissiveIntensity = 1;
+        glowMaterials.push(copy);
+      }
+      return copy;
+    };
+    model.traverse((node) => {
+      if (!node.isMesh || !node.material) return;
+      node.material = Array.isArray(node.material)
+        ? node.material.map(cloneMaterial)
+        : cloneMaterial(node.material);
+    });
+
+    /* Centre the model on the group's origin. */
+    body.updateMatrixWorld(true);
+    let box = new THREE.Box3().setFromObject(body);
+    const center = box.getCenter(new THREE.Vector3());
+    model.position.sub(center);
+
+    /* Scale to a type-sized piece, relative to the player's hull radius. */
+    body.updateMatrixWorld(true);
+    box = new THREE.Box3().setFromObject(body);
+    const rawSize = box.getSize(new THREE.Vector3());
+    const rawMax = Math.max(rawSize.x, rawSize.y, rawSize.z);
+    const range = DEBRIS_SIZE_BY_TYPE[entry.type] ?? DEBRIS_SIZE_BY_TYPE['hull-section'];
+    const targetSize = level.hullRadius * (range[0] + (range[1] - range[0]) * random());
+    const scale = rawMax > 1e-6 ? targetSize / rawMax : 1;
+    body.scale.setScalar(scale);
+    body.updateMatrixWorld(true);
+    box = new THREE.Box3().setFromObject(body);
+    const reach = box.getSize(new THREE.Vector3()).length() * 0.5;
+
+    /* Tumble about one fixed random local axis. */
+    const tumbleAxis = new THREE.Vector3(
+      random() * 2 - 1,
+      random() * 2 - 1,
+      random() * 2 - 1,
+    );
+    if (tumbleAxis.lengthSq() < 1e-4) tumbleAxis.set(0.3, 0.8, 0.5);
+    tumbleAxis.normalize();
+    const tumble = new THREE.Quaternion().setFromAxisAngle(tumbleAxis, random() * Math.PI * 2);
+    const tumbleSpeed = (
+      DEBRIS_TUMBLE_SPEED_MIN
+      + (DEBRIS_TUMBLE_SPEED_MAX - DEBRIS_TUMBLE_SPEED_MIN) * random()
+    ) * (random() < 0.5 ? -1 : 1);
+
+    /* Health percentage is rolled once when the piece is made. */
+    const health = 1 + Math.floor(random() * 100);
+
+    /* Only intact hull pieces pulse with a green glow: their cloned
+       materials glow green, and a soft halo sprite pulses with them. */
+    let glowSprite = null;
+    if (isIntactHull) {
+      const glowMaterial = getOrbitGlowMaterial().clone();
+      glowMaterial.opacity = 0.55;
+      materials.push(glowMaterial);
+      glowSprite = new THREE.Sprite(glowMaterial);
+      glowSprite.name = 'debris-glow';
+      glowSprite.scale.setScalar(DEBRIS_GLOW_DIAMETER_FACTOR * reach);
+      glowSprite.renderOrder = 3;
+      group.add(glowSprite);
+    }
+
+    group.name = `debris-${id}-${entry.type}`;
+
+    /* Floating info card, hidden until the radar detects this piece. */
+    let card = null;
+    if (cardRoot) {
+      card = document.createElement('div');
+      card.className = 'debris-card';
+      card.hidden = true;
+      card.dataset.debrisId = String(id);
+      card.dataset.debrisType = entry.type;
+      const typeEl = document.createElement('span');
+      typeEl.className = 'debris-card-type';
+      /* An intact assembled ship shows its own ship name; other debris shows
+         its object name (Intact hull, Engine mount, Lone engine). */
+      typeEl.textContent = displayName;
+      const healthEl = document.createElement('span');
+      healthEl.className = 'debris-card-health';
+      healthEl.textContent = `health ${health}%`;
+      card.setAttribute('aria-label', entry.shipName
+        ? `${entry.shipName}, intact ship, health ${health} percent`
+        : `${entry.label}, health ${health} percent`);
+      card.append(typeEl, healthEl);
+      cardRoot.appendChild(card);
+    }
+
+    return {
+      id,
+      type: entry.type,
+      label: entry.label,
+      shipName: entry.shipName ?? null,
+      isIntactHull,
+      isIntactShip,
+      health,
+      group,
+      body,
+      orbit,
+      phase,
+      reach,
+      tumbleAxis,
+      tumble,
+      tumbleSpeed,
+      glowMaterials,
+      glowSprite,
+      materials,
+      card,
+      revealed: false,
+    };
+  }
+
+  /**
+   * Advance the 9 debris orbits and every piece's tumble, and pulse the green
+   * glow on intact hull pieces only.
+   */
+  function updateDebrisOrbits(dt) {
+    for (const orbit of level.debrisOrbits) {
+      orbit.angle = (orbit.angle + orbit.direction * orbit.speed * dt) % (Math.PI * 2);
+    }
+    debrisPulseTime += dt;
+    for (const debris of level.debris) {
+      _tumbleStep.setFromAxisAngle(debris.tumbleAxis, debris.tumbleSpeed * dt);
+      debris.tumble.multiply(_tumbleStep);
+      applyDebrisTransform(debris);
+      if (!debris.isIntactHull) continue;
+      const wave = 0.5 + 0.5 * Math.sin(debrisPulseTime * 2.8 + debris.phase);
+      for (const mat of debris.glowMaterials) {
+        mat.emissiveIntensity = 0.35 + 1.15 * wave;
+      }
+      if (debris.glowSprite) debris.glowSprite.material.opacity = 0.18 + 0.5 * wave;
+    }
+  }
+
+  /**
+   * Create the 9 debris orbits around the core and fill each with 1–3 pieces
+   * from the ship piece pool. Composition, phases, sizes, health and glow
+   * layout use a fresh random seed on every load, so each dungeon and each
+   * new game gets a different mix.
+   */
+  async function placeDebrisOrbits(spawn) {
+    if (!spawn) return;
+    const center = spawn.center
+      ? levelRoot.localToWorld(spawn.center.clone())
+      : spawn.position.clone();
+    const caveFree = spawn.clearRadius > 0 ? spawn.clearRadius * level.levelScale : 0;
+    const coreRadius = level.coreRadius > 0
+      ? level.coreRadius
+      : level.hullRadius * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
+
+    let pool;
+    try {
+      pool = await buildDebrisPiecePool();
+    } catch (err) {
+      console.warn('[level builder] debris piece pool failed', err);
+      return;
+    }
+    if (!pool?.length) return;
+
+    const random = seededRandom(
+      ((level.spawnSeed ^ 0x9e3779b9) ^ Math.floor(Math.random() * 0xffffffff)) >>> 0,
+    );
+    const cardRoot = typeof document !== 'undefined' ? document.getElementById('debrisCards') : null;
+    cardRoot?.replaceChildren();
+
+    let nextId = 1;
+    let placed = 0;
+    const orbitSlot = (Math.PI * 2) / DEBRIS_ORBIT_COUNT;
+    for (let o = 0; o < DEBRIS_ORBIT_COUNT; o++) {
+      const count = DEBRIS_PER_ORBIT_MIN
+        + Math.floor(random() * (DEBRIS_PER_ORBIT_MAX - DEBRIS_PER_ORBIT_MIN + 1));
+      const { u, v } = randomOrbitPlane(random);
+      const orbit = {
+        index: o,
+        center: center.clone(),
+        radius: 0,
+        u,
+        v,
+        angle: o * orbitSlot + random() * orbitSlot * 0.5,
+        speed: DEBRIS_ORBIT_SPEED_MIN
+          + (DEBRIS_ORBIT_SPEED_MAX - DEBRIS_ORBIT_SPEED_MIN) * random(),
+        direction: random() < 0.5 ? -1 : 1,
+      };
+
+      const pieces = [];
+      const phaseSlot = (Math.PI * 2) / count;
+      for (let j = 0; j < count; j++) {
+        const entry = pool[Math.floor(random() * pool.length)];
+        const phase = j * phaseSlot + random() * phaseSlot * 0.35;
+        const debris = createDebrisPiece(entry, orbit, phase, random, nextId++, cardRoot);
+        pieces.push(debris);
+        placed++;
+      }
+
+      /* Orbit radius: near the middle of the annulus between core and wall.
+         If the cavern is too tight for the debris itself, shrink the pieces
+         on this orbit just enough to fit. */
+      const gap = level.hullRadius * 0.4;
+      let maxReach = Math.max(...pieces.map((d) => d.reach));
+      const outerLimit = caveFree > 0 ? caveFree * DEBRIS_ORBIT_OUTER_FRACTION : 0;
+      let safeMin = coreRadius + maxReach + gap;
+      let safeMax = caveFree > 0 ? outerLimit - maxReach - gap : safeMin + level.hullRadius * 4;
+      if (caveFree > 0 && safeMax < safeMin) {
+        const fitReach = Math.max(0, (outerLimit - coreRadius) / 2 - gap);
+        const shrink = maxReach > 0 ? Math.max(0.05, fitReach / maxReach) : 1;
+        for (const debris of pieces) {
+          debris.body.scale.multiplyScalar(shrink);
+          debris.reach *= shrink;
+          if (debris.glowSprite) {
+            debris.glowSprite.scale.setScalar(DEBRIS_GLOW_DIAMETER_FACTOR * debris.reach);
+          }
+        }
+        maxReach *= shrink;
+        safeMin = coreRadius + maxReach + gap;
+        safeMax = outerLimit - maxReach - gap;
+        if (safeMax < safeMin) safeMax = safeMin;
+      }
+
+      let radius;
+      if (caveFree > 0) {
+        const annulus = Math.max(0, outerLimit - coreRadius);
+        const preferred = coreRadius + annulus
+          * (0.5 + (random() * 2 - 1) * DEBRIS_ORBIT_RADIUS_JITTER);
+        radius = Math.min(safeMax, Math.max(safeMin, preferred));
+      } else {
+        radius = safeMin + (safeMax - safeMin) * random();
+      }
+      orbit.radius = radius;
+      level.debrisOrbits.push(orbit);
+
+      for (const debris of pieces) {
+        applyDebrisTransform(debris);
+        debrisOrbitsGroup.add(debris.group);
+        level.debris.push(debris);
+      }
+    }
+
+    debrisPulseTime = 0;
+    console.info(`[level builder] debris orbits placed ${DEBRIS_ORBIT_COUNT} orbits / ${placed} pieces`);
+  }
+
+  /** Hide every floating debris card and clear its detected state. */
+  function hideDebrisCards() {
+    for (const debris of level.debris) {
+      debris.revealed = false;
+      if (debris.card && !debris.card.hidden) debris.card.hidden = true;
+    }
+  }
+
+  /**
+   * Show a floating info card for every debris piece inside the radar range
+   * and hide it as soon as that piece leaves the range. A piece is in range
+   * when its nearest edge is within radar.maxRadius of the ship.
+   */
+  function updateDebrisCards(ship) {
+    for (const debris of level.debris) {
+      _cardProjection.copy(debris.group.position).sub(ship);
+      const inRange = radar.active
+        && radar.maxRadius > 0
+        && _cardProjection.length() - debris.reach <= radar.maxRadius;
+      debris.revealed = inRange;
+      const card = debris.card;
+      if (!card) continue;
+      if (!inRange) {
+        if (!card.hidden) card.hidden = true;
+        continue;
+      }
+
+      /* Project the debris position to screen space for the card anchor. */
+      _cardProjection.copy(debris.group.position).project(camera);
+      const onScreen = _cardProjection.z > -1 && _cardProjection.z < 1
+        && Math.abs(_cardProjection.x) <= 1.02
+        && Math.abs(_cardProjection.y) <= 1.02;
+      if (!onScreen) {
+        if (!card.hidden) card.hidden = true;
+        continue;
+      }
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      card.style.left = `${((_cardProjection.x * 0.5 + 0.5) * w).toFixed(1)}px`;
+      card.style.top = `${((-_cardProjection.y * 0.5 + 0.5) * h).toFixed(1)}px`;
+      if (card.hidden) card.hidden = false;
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Chamber links: glowing beams on the links of the current cavern
+   * ---------------------------------------------------------------- */
+
+  const _chamberProbe = new THREE.Vector3();
+  const _linkDir = new THREE.Vector3();
+  const _beamAxis = new THREE.Vector3();
+
+  function clearLinkMarkers() {
+    const state = level.linkMarkers;
+    if (state.group) {
+      state.group.removeFromParent();
+      state.group.clear();
+      state.group = null;
+    }
+    for (const mat of state.materials) mat.dispose();
+    state.materials = [];
+  }
+
+  /** Links of the route: child -> child along the route, grandchild -> parent. */
+  function buildChamberLinks() {
+    level.links = [];
+    const childCaves = [];
+    level.caveChildren.forEach((child, i) => {
+      if (child.kind === 'child') childCaves.push(i);
+    });
+
+    const spans = Math.max(1, childCaves.length - 1);
+    for (let k = 0; k + 1 < childCaves.length; k++) {
+      level.links.push({
+        a: childCaves[k],
+        b: childCaves[k + 1],
+        color: routeColor((k + 0.5) / spans),
+      });
+    }
+
+    level.caveChildren.forEach((child, i) => {
+      if (child.kind !== 'grandchild' || !childCaves.length) return;
+      let parentChain = Number.isFinite(child.parent) ? child.parent : null;
+      if (parentChain === null || !childCaves[parentChain]) {
+        /* No parent on the record: link to the nearest route child. */
+        let best = Infinity;
+        parentChain = 0;
+        childCaves.forEach((ci, k) => {
+          const c = level.caveChildren[ci];
+          const d2 = (c.x - child.x) ** 2 + (c.y - child.y) ** 2 + (c.z - child.z) ** 2;
+          if (d2 < best) {
+            best = d2;
+            parentChain = k;
+          }
+        });
+      }
+      level.links.push({
+        a: childCaves[parentChain],
+        b: i,
+        color: GRAND_LINK_COLOR.clone(),
+      });
+    });
+  }
+
+  /** Index of the cavern the ship currently sits in. */
+  function currentChamberIndex() {
+    const ship = level.shipHitbox?.position;
+    if (!ship || !level.caveChildren.length) return level.spawn?.caveIndex ?? -1;
+    levelRoot.updateMatrixWorld();
+    levelRoot.worldToLocal(_chamberProbe.copy(ship));
+    let best = -1;
+    let bestT = Infinity;
+    level.caveChildren.forEach((child, i) => {
+      if (!(child.r > 0)) return;
+      const d = Math.hypot(child.x - _chamberProbe.x, child.y - _chamberProbe.y, child.z - _chamberProbe.z);
+      if (d > child.r) return;
+      const t = d / child.r;
+      if (t < bestT) {
+        bestT = t;
+        best = i;
+      }
+    });
+    return best >= 0 ? best : (level.spawn?.caveIndex ?? -1);
+  }
+
+  /** Rebuild the markers when the ship enters another cavern. */
+  function refreshLinkMarkers(force = false) {
+    const chamber = currentChamberIndex();
+    const state = level.linkMarkers;
+    if (!force && chamber === state.chamberIndex) return;
+    clearLinkMarkers();
+    state.chamberIndex = chamber;
+    const here = level.caveChildren[chamber];
+    if (!here || !(here.r > 0)) return;
+
+    const group = new THREE.Group();
+    group.name = 'chamber-links';
+    scene.add(group);
+    state.group = group;
+
+    const hereCenter = levelRoot.localToWorld(new THREE.Vector3(here.x, here.y, here.z));
+    const hereRadius = here.r * level.levelScale;
+    const otherCenter = new THREE.Vector3();
+    const base = new THREE.Vector3();
+
+    for (const link of level.links) {
+      let otherIndex;
+      if (link.a === chamber) otherIndex = link.b;
+      else if (link.b === chamber) otherIndex = link.a;
+      else continue;
+      const other = level.caveChildren[otherIndex];
+      if (!other) continue;
+
+      otherCenter.copy(levelRoot.localToWorld(new THREE.Vector3(other.x, other.y, other.z)));
+      _linkDir.copy(otherCenter).sub(hereCenter);
+      const dist = _linkDir.length();
+      if (!(dist > 1e-6)) continue;
+      _linkDir.divideScalar(dist);
+
+      /* The link mouth on the wall of the current cavern. */
+      const hit = castWall(hereCenter, _linkDir, hereRadius * 1.2);
+      if (hit) base.copy(hit.point);
+      else base.copy(hereCenter).addScaledVector(_linkDir, hereRadius * 0.9);
+      /* Stand just off the rock; the column points inward at the dungeon centre. */
+      base.addScaledVector(_linkDir, -LINK_WALL_OFFSET);
+      _beamAxis.copy(hereCenter).sub(base);
+      const reach = _beamAxis.length();
+      if (!(reach > 1e-6)) continue;
+      _beamAxis.divideScalar(reach);
+
+      let height = Math.min(LINK_BEAM_MAX_HEIGHT, reach);
+      const ahead = castWall(base, _beamAxis, height + 0.2);
+      if (ahead) height = Math.min(height, Math.max(0, ahead.distance - 0.2));
+      if (!(height > 0.2)) continue;
+
+      const mat = createLinkBeamMaterial(link.color);
+      const mesh = new THREE.Mesh(linkBeamGeometry, mat);
+      mesh.name = 'chamber-link';
+      mesh.position.copy(base).addScaledVector(_beamAxis, height / 2);
+      mesh.quaternion.setFromUnitVectors(Y_AXIS, _beamAxis);
+      mesh.scale.set(LINK_BEAM_RADIUS, height, LINK_BEAM_RADIUS);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 4;
+      group.add(mesh);
+      state.materials.push(mat);
+    }
+  }
+
+  function updateLinkMarkers(dt) {
+    refreshLinkMarkers();
+    const state = level.linkMarkers;
+    if (!state.materials.length) return;
+    state.time += dt;
+    const pulse = 0.82 + 0.18 * Math.sin(state.time * 3.2);
+    for (const mat of state.materials) mat.uniforms.uPulse.value = pulse;
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Enemies and radar
+   * ---------------------------------------------------------------- */
+
+  /**
+   * Build the enemy flocks. Each of 3 flocks is anchored to a different debris
+   * mesh: fully intact assembled ships first, then complete ship hulls, and
+   * only rarely (when neither is left) a single good-health debris piece.
+   * 20 mines orbit at 100 m, 15 drones and 3 soldiers orbit inside that radius
+   * (between the debris and the mines), and 2 soldiers orbit at 120 m. Every
+   * enemy keeps its distance from the anchor, so each flock travels with its
+   * debris mesh around the core. A few drones per flock stream to the core and
+   * back.
+   */
+  function spawnEnemies(enemyTemplates = null) {
+    if (!level.spawn || !level.debris.length) return;
+    const coreCenter = level.spawn.center
+      ? levelRoot.localToWorld(level.spawn.center.clone())
+      : level.spawn.position.clone();
+    enemyCoreCenter = coreCenter;
+
+    const random = seededRandom((level.spawnSeed ^ 0x1b873593) >>> 0);
+    const intactShips = level.debris.filter((d) => d.isIntactShip && !d.flock);
+    const intactHulls = level.debris.filter((d) => !d.isIntactShip && d.isIntactHull && !d.flock);
+    const goodPieces = level.debris.filter(
+      (d) => !d.isIntactShip && !d.isIntactHull && d.health >= FLOCK_GOOD_HEALTH && !d.flock,
+    );
+    const restPieces = level.debris.filter(
+      (d) => !d.isIntactShip && !d.isIntactHull && d.health < FLOCK_GOOD_HEALTH && !d.flock,
+    );
+    const anchors = [];
+    const takeRandom = (list) => {
+      if (!list.length) return null;
+      return list.splice(Math.floor(random() * list.length), 1)[0];
+    };
+    while (anchors.length < ENEMY_FLOCK_COUNT) {
+      const anchor = takeRandom(intactShips)
+        ?? takeRandom(intactHulls)
+        ?? takeRandom(goodPieces)
+        ?? takeRandom(restPieces);
+      if (!anchor) break;
+      anchors.push(anchor);
+    }
+    if (!anchors.length) {
+      console.warn('[level builder] no debris anchor for enemy flocks');
+      return;
+    }
+
+    let placed = 0;
+    const addEnemy = (flock, anchor, kind, role, options) => {
+      const enemy = kind === 'mine'
+        ? new Mine(random, enemyTemplates?.mine ?? null)
+        : kind === 'drone'
+          ? new Drone(random, enemyTemplates?.drone ?? null)
+          : new Soldier(random, enemyTemplates?.soldier ?? null);
+
+      /* Inner ring: between the debris surface and the mine ring. */
+      let radius = options.distance;
+      if (options.insideDebrisAndMines) {
+        const inner = anchor.reach + enemy.bodyRadius + 3;
+        const outer = Math.max(inner, FLOCK_MINE_RADIUS - enemy.bodyRadius - 4);
+        radius = inner + (outer - inner) * (0.1 + 0.9 * random());
+      }
+
+      const { u, v } = randomOrbitPlane(random);
+      const orbit = {
+        radius,
+        u,
+        v,
+        angle: options.phase,
+        speed: options.speed[0] + (options.speed[1] - options.speed[0]) * random(),
+        direction: random() < 0.5 ? -1 : 1,
+      };
+      enemy.cave = null;
+      enemy.setFlock(flock, orbit, role);
+      enemiesGroup.add(enemy.group);
+      level.enemies.push(enemy);
+      flock.enemies.push(enemy);
+      placed++;
+    };
+
+    for (let fi = 0; fi < anchors.length; fi++) {
+      const anchor = anchors[fi];
+      const flock = {
+        index: fi,
+        anchor,
+        debrisId: anchor.id,
+        enemies: [],
+        counts: { mine: 0, drone: 0, soldier: 0 },
+      };
+      level.enemyFlocks.push(flock);
+      anchor.flock = flock;
+
+      const ring = (count, index) => (index / count) * Math.PI * 2;
+
+      /* 20 mines: fixed circle 100 m from the debris mesh. */
+      for (let i = 0; i < FLOCK_MINES; i++) {
+        addEnemy(flock, anchor, 'mine', 'mine', {
+          distance: FLOCK_MINE_RADIUS,
+          speed: [0.03, 0.07],
+          phase: ring(FLOCK_MINES, i) + random() * 0.3,
+        });
+        flock.counts.mine++;
+      }
+
+      /* 15 drones: orbit in the volume between the debris and the mines. */
+      for (let i = 0; i < FLOCK_DRONES; i++) {
+        addEnemy(flock, anchor, 'drone', 'drone', {
+          insideDebrisAndMines: true,
+          speed: [0.08, 0.18],
+          phase: ring(FLOCK_DRONES, i) + random() * 0.35,
+        });
+        flock.counts.drone++;
+      }
+
+      /* 3 soldiers: also between the debris and the mines. */
+      for (let i = 0; i < FLOCK_INNER_SOLDIERS; i++) {
+        addEnemy(flock, anchor, 'soldier', 'innerSoldier', {
+          insideDebrisAndMines: true,
+          speed: [0.06, 0.12],
+          phase: ring(FLOCK_INNER_SOLDIERS, i) + 0.5 + random() * 0.3,
+        });
+        flock.counts.soldier++;
+      }
+
+      /* 2 soldiers: fixed circle 120 m from the debris mesh. */
+      for (let i = 0; i < FLOCK_OUTER_SOLDIERS; i++) {
+        addEnemy(flock, anchor, 'soldier', 'outerSoldier', {
+          distance: FLOCK_OUTER_SOLDIER_RADIUS,
+          speed: [0.04, 0.08],
+          phase: ring(FLOCK_OUTER_SOLDIERS, i) + 0.4 + random() * 0.3,
+        });
+        flock.counts.soldier++;
+      }
+    }
+
+    /* Start the drone stream: a few drones per flock peel off for the core on
+       staggered timers, hover there, then fly back to the nearest flock. */
+    const coreRadius = level.coreRadius > 0
+      ? level.coreRadius
+      : level.hullRadius * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
+    let streamed = 0;
+    if (coreRadius > 0) {
+      for (const flock of level.enemyFlocks) {
+        const drones = flock.enemies.filter((e) => e.type === 'drone');
+        const count = Math.min(FLOCK_WANDER_DRONES, Math.max(0, drones.length - 1));
+        for (let i = 0; i < count; i++) {
+          const delay = 0.5 + i * (4 + random() * 3) + random() * 2;
+          drones[i].sendToCore(coreCenter, coreRadius, delay);
+          streamed++;
+        }
+      }
+    }
+
+    const counts = level.enemyFlocks
+      .map((f) => `${f.counts.mine}/${f.counts.drone}/${f.counts.soldier}`)
+      .join(' · ');
+    console.info(`[level builder] enemy flocks placed ${level.enemyFlocks.length} · enemies ${placed}/${ENEMY_COUNT} · ${counts} · ${streamed} drones streaming`);
+  }
+
+  /**
+   * A hovering drone wants to go back. Pick the nearest flock that has a drone
+   * on its orbit, hand that slot to the arriving drone, and send the old member
+   * to the core at once so the flock numbers stay the same (one joins, one
+   * leaves; two join, two leave).
+   */
+  function requestDroneReturn(enemy) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const flock of level.enemyFlocks) {
+      const anchorPos = flock.anchor?.group?.position;
+      if (!anchorPos) continue;
+      const d = anchorPos.distanceTo(enemy.group.position);
+      if (d >= bestDist) continue;
+      const member = flock.enemies.find((e) => e !== enemy
+        && e.type === 'drone'
+        && e.mode === 'flock'
+        && e.flock === flock
+        && e.flockOrbit);
+      if (!member) continue;
+      bestDist = d;
+      best = { flock, member };
+    }
+    if (!best) {
+      /* Every nearby flock is already short of a free slot: hover a bit more. */
+      enemy.hoverTime = 5;
+      return;
+    }
+    const { flock, member } = best;
+    const orbit = member.flockOrbit;
+    enemy.flock = flock;
+    enemy.flockOrbit = orbit;
+    enemy.flockRole = 'drone';
+    enemy.travelSpeed = 18 + Math.random() * 10;
+    enemy.mode = 'toFlock';
+
+    if (!member.coreCenter) member.coreCenter = new THREE.Vector3();
+    member.coreCenter.copy(enemyCoreCenter);
+    member.coreRadius = level.coreRadius > 0 ? level.coreRadius : 0;
+    member.beginTripToCore();
+  }
+
+  /** Arm the radar sweep for the current ship. */
+  function startRadar() {
+    radar.maxRadius = level.shipLength * RADAR_RANGE_SHIP_LENGTHS;
+    radar.active = radar.maxRadius > 0 && Boolean(level.shipHitbox);
+    radar.elapsed = 0;
+    radar.progress = 0;
+    radar.radius = 0;
+    radar.sweepId++;
+    radarSphere.visible = radar.active;
+    radarMaterial.opacity = 0;
+    for (const enemy of level.enemies) enemy.revealedSweep = -1;
+    hideDebrisCards();
+  }
+
+  /** Spin and drift every enemy, and run their player-detection check. */
+  function updateEnemies(dt) {
+    const hitbox = level.shipHitbox;
+    const coreCenter = enemyCoreCenter;
+    let current = null;
+    const ctx = {
+      shipHitbox: pilot ? hitbox : null,
+      shipHalf: level.shipHalf,
+      shipPosition: pilot ? hitbox.position : null,
+      shipRadius: level.hullRadius || 0,
+      enemyFlocks: level.enemyFlocks,
+      random: Math.random,
+      requestReturn: (enemy) => requestDroneReturn(enemy),
+      onEnemyDestroyed: (enemy) => destroyEnemy(enemy),
+      onHitPlayer: () => damageShield(10),
+      canOccupy: (pos, radius) => {
+        if (coreCenter && level.coreRadius > 0
+          && pos.distanceTo(coreCenter) < level.coreRadius + radius) return false;
+        const cave = current?.cave;
+        if (cave) {
+          /* Far inside the cave's free sphere no rock can be near. */
+          if (pos.distanceTo(cave.center) + radius + ENEMY_CAVE_MARGIN <= cave.free) return true;
+          /* Near the edge: test the real rock, but at most once per interval. */
+          if (current.probeTimer > 0) return false;
+          current.probeTimer = ENEMY_PROBE_INTERVAL;
+        }
+        return !wallWithin(pos, radius);
+      },
+    };
+    const alive = [];
+    for (const enemy of level.enemies) {
+      if (enemy.probeTimer > 0) enemy.probeTimer -= dt;
+      current = enemy;
+      if (enemy.dead) {
+        if (enemy.explosionPosition) spawnExplosion(enemy.explosionPosition.clone());
+        enemy.dispose();
+        if (enemy.flock?.enemies) enemy.flock.enemies = enemy.flock.enemies.filter((e) => e !== enemy);
+        continue;
+      }
+      enemy.update(dt, ctx);
+      if (enemy.dead) {
+        if (enemy.explosionPosition) spawnExplosion(enemy.explosionPosition.clone());
+        enemy.dispose();
+        if (enemy.flock?.enemies) enemy.flock.enemies = enemy.flock.enemies.filter((e) => e !== enemy);
+        continue;
+      }
+      alive.push(enemy);
+    }
+    level.enemies = alive;
+    current = null;
+  }
+
+  /** Grow the radar sphere, fade it, reveal enemies, and update debris cards. */
+  function updateRadar(dt) {
+    if (!radar.active) {
+      hideDebrisCards();
+      return;
+    }
+    radar.elapsed += dt;
+    if (radar.elapsed >= RADAR_PERIOD) {
+      radar.elapsed %= RADAR_PERIOD;
+      radar.sweepId++;
+      for (const enemy of level.enemies) enemy.revealedSweep = -1;
+    }
+
+    const progress = Math.min(1, radar.elapsed / RADAR_PERIOD);
+    radar.progress = progress;
+    radar.radius = radar.maxRadius * progress;
+    const ship = level.shipHitbox?.position;
+    if (!ship) {
+      hideDebrisCards();
+      return;
+    }
+
+    radarSphere.position.copy(ship);
+    radarSphere.scale.setScalar(Math.max(1e-4, radar.radius));
+    radarMaterial.opacity = RADAR_OPACITY * (1 - progress);
+
+    if (radar.radius > 0) {
+      const offset = _radarOffset;
+      for (const enemy of level.enemies) {
+        if (enemy.revealedSweep === radar.sweepId) continue;
+        offset.copy(enemy.group.position).sub(ship);
+        const distance = offset.length();
+        if (distance > radar.radius + enemy.bodyRadius) continue;
+        enemy.revealedSweep = radar.sweepId;
+        enemy.revealed = true;
+        onRadarDetect?.({
+          id: enemy.id,
+          type: enemy.type,
+          offset: { x: offset.x, y: offset.y, z: offset.z },
+          distance,
+          maxRadius: radar.maxRadius,
+          sweepId: radar.sweepId,
+        });
+      }
+    }
+
+    /* Debris cards show while a piece is inside the radar's maximum range. */
+    updateDebrisCards(ship);
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  The ship's landing point and the level's scale
+   * ---------------------------------------------------------------- */
+
+  /** Every cave with enough free space in it to hold the hull. */
+  function spawnBands() {
+    return level.caves
+      .map((cave, index) => {
+        const info = cave.userData.cave ?? {};
+        const R = info.R ?? 0;
+        const clearRadius = info.clearRadius ?? R * 0.6;
+        return {
+          index,
+          child: level.caveChildren[index] ?? null,
+          center: cave.position.clone(),
+          R,
+          clearRadius,
+        };
+      })
+      .filter((band) => band.R > 0 && band.clearRadius > band.R * 0.15);
+  }
+
+  /** The hull's own size, measured at model scale (it is never shrunk here). */
+  function hullMetrics(hitbox) {
+    let size;
+    if (level.shipSize) {
+      size = new THREE.Vector3(level.shipSize.x, level.shipSize.y, level.shipSize.z);
+    } else {
+      size = new THREE.Box3().setFromObject(hitbox).getSize(new THREE.Vector3());
+    }
+    const length = Math.max(size.x, size.y, size.z) || 1;
+    const radius = Math.max(1e-3, size.length() / 2);
+    return { size, length, radius };
+  }
+
+  /** Hull volume: the volume of the hull's bounding box (model units³). */
+  function shipVolume(size) {
+    return Math.max(1e-9, size.x * size.y * size.z);
+  }
+
+  /** Volume of one spherical room of baked radius `r` (baked units³). */
+  function roomVolumeBaked(r) {
+    return Number.isFinite(r) && r > 0 ? (4 / 3) * Math.PI * r * r * r : 0;
+  }
+
+  /**
+   * Scale so the spawn room's volume : ship volume = DUNGEON_TO_SHIP_VOLUME:
+   *   s³ × roomBaked = ratio × shipVolume
+   * The room is the sphere the ship spawns in, child or grandchild.
+   */
+  function volumeScale(size, roomRadius) {
+    const baked = roomVolumeBaked(roomRadius);
+    if (!(baked > 0)) return 1;
+    return Math.cbrt((DUNGEON_TO_SHIP_VOLUME * shipVolume(size)) / baked);
+  }
+
+  /**
+   * Park the hull in a cavern and start piloting it.
+   *
+   * The level root is scaled so the spawn room (the child or grandchild sphere
+   * the hull lands in) is `DUNGEON_TO_SHIP_VOLUME` times the hull's volume,
+   * which turns the baked hive kilometres into a cave the ship can fly around
+   * inside. The hull is then placed in the free space of that cavern, nose
+   * toward the sphere's centre, and given a ShipController built from the
+   * record's control envelope.
+   */
+  function spawnShip(random) {
+    const hitbox = level.shipHitbox;
+    if (!hitbox) return null;
+
+    const hull = hullMetrics(hitbox);
+    const { radius: hullRadius } = hull;
+    level.shipLength = hull.length;
+    level.shipHalf.set(hull.size.x / 2, hull.size.y / 2, hull.size.z / 2);
+    const bands = spawnBands();
+    /* Spawn in the cavern that the picked entry point sits in: the entry point
+       is the centre of the route's first child sphere. */
+    let band = null;
+    if (bands.length) {
+      if (level.entryPoint) {
+        let best = Infinity;
+        for (const candidate of bands) {
+          const c = candidate.center;
+          const e = level.entryPoint;
+          const d2 = (c.x - e.x) ** 2 + (c.y - e.y) ** 2 + (c.z - e.z) ** 2;
+          if (d2 < best) {
+            best = d2;
+            band = candidate;
+          }
+        }
+      } else {
+        band = bands[Math.floor(random() * bands.length)];
+      }
+    }
+    /* The ship keeps the max zoom-in distance off every wall: 80% of the
+       starting camera-to-ship distance (6 hull radii). */
+    const shipClearance =
+      hullRadius * CAMERA_DISTANCE_HULL_RADII * (1 - CAMERA_ZOOM_FRACTION);
+    level.shipClearance = shipClearance;
+
+    /* ---- scale the level off the hull, by the spawn room's volume ---- */
+    level.levelScale = band ? volumeScale(hull.size, band.R) : 1;
+    level.hullRadius = hullRadius;
+    {
+      const ship = shipVolume(hull.size);
+      const baked = band ? roomVolumeBaked(band.R) : 0;
+      const world = baked * level.levelScale ** 3;
+      level.volumes = { ship, dungeonBaked: baked, dungeonWorld: world, ratio: world / ship };
+    }
+    levelRoot.scale.setScalar(level.levelScale);
+    levelRoot.position.copy(level.bounds.center).multiplyScalar(-level.levelScale);
+    levelRoot.updateMatrixWorld(true);
+
+    /* ---- wall colliders: the real rock meshes of every cavern ---- */
+    level.wallCaves = [];
+    for (const cave of level.caves) {
+      const info = cave.userData.cave ?? {};
+      const meshes = [];
+      cave.traverse((node) => {
+        if (!node.isMesh) return;
+        if (node.name === 'cave-crust' || node.name === 'cave-stalactites' || node.name === 'cave-boulders') {
+          meshes.push(node);
+        }
+      });
+      if (!meshes.length) continue;
+      level.wallCaves.push({
+        center: cave.getWorldPosition(new THREE.Vector3()),
+        radius: (info.shellRadius ?? info.R ?? 1) * level.levelScale,
+        meshes,
+      });
+    }
+
+    /* ---- where the hull lands ---- */
+    let spawn = null;
+
+    if (band) {
+      /* Uniform over the sphere, so the ship can land anywhere in the cavern. */
+      const y = random() * 2 - 1;
+      const angle = Math.PI * 2 * random();
+      const ring = Math.sqrt(Math.max(0, 1 - y * y));
+      const direction = new THREE.Vector3(
+        ring * Math.cos(angle),
+        y,
+        ring * Math.sin(angle),
+      );
+
+      /* As close to the rock as the wall clearance allows: walk out from the
+         room's centre along the direction and take the farthest point that
+         still keeps `shipClearance` between the hull and every wall. */
+      const radial = wallSpawnRadial(band, direction, shipClearance * 1.001);
+      const baked = band.center.clone().addScaledVector(direction, radial);
+
+      spawn = {
+        caveIndex: band.index,
+        child: band.child,
+        center: band.center.clone(),
+        direction,
+        radial,
+        radius: band.R,
+        clearRadius: band.clearRadius,
+        baked,
+        position: levelRoot.localToWorld(baked.clone()),
+      };
+    } else {
+      const at = level.entryPoint
+        ? new THREE.Vector3(level.entryPoint.x, level.entryPoint.y, level.entryPoint.z)
+        : new THREE.Vector3(0, 0, 0);
+      spawn = {
+        caveIndex: -1,
+        child: null,
+        center: null,
+        direction: new THREE.Vector3(0, 1, 0),
+        radial: 0,
+        radius: 0,
+        clearRadius: 0,
+        baked: at,
+        position: levelRoot.localToWorld(at.clone()),
+      };
+    }
+
+    /* The hull joins the scene directly: it is never scaled with the level. */
+    hitbox.removeFromParent();
+    scene.add(hitbox);
+    hitbox.position.copy(spawn.position);
+    hitbox.scale.setScalar(1);
+
+    if (level.shipMesh && level.shipMesh.parent !== hitbox) {
+      level.shipMesh.removeFromParent();
+      hitbox.add(level.shipMesh);
+    }
+    if (level.shipMesh) level.shipMesh.rotation.set(0, 0, 0);
+
+    /* Collect the hull's turrets for firing. */
+    level.turrets = [];
+    if (level.shipMesh) {
+      level.shipMesh.traverse((o) => {
+        if (o.isMesh && o.name === 'ship-turret') level.turrets.push(o);
+      });
+    }
+
+    /* Cargo: capacity by ship class, 100 tonnes of ammo on spawn. */
+    level.cargo = {
+      capacity: Number.isFinite(level.shipCargoCapacity) ? level.shipCargoCapacity : 100,
+      ammo: 100,
+      loot: 0,
+    };
+
+    /* Shield icosahedron around the hull. Invisible after a blue flash. */
+    level.shieldHealth = 100;
+    const shieldGeometry = new THREE.IcosahedronGeometry(Math.max(2, hullRadius * 1.25), 1);
+    const shieldMaterial = new THREE.MeshBasicMaterial({
+      color: 0x3fa9ff,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    level.shield = new THREE.Mesh(shieldGeometry, shieldMaterial);
+    level.shield.name = 'ship-shield';
+    level.shield.position.set(0, 0, 0);
+    hitbox.add(level.shield);
+    level.shieldFlash = 1.6;
+
+    /* The nose (+X) points down at the child's centre. */
+    const nose = spawn.child
+      ? levelRoot
+          .localToWorld(new THREE.Vector3(spawn.child.x, spawn.child.y, spawn.child.z))
+          .sub(spawn.position)
+          .normalize()
+      : new THREE.Vector3(0, 0, -1);
+    hitbox.quaternion.setFromUnitVectors(level.shipForward, nose);
+
+    /* ---- camera: behind, above and to the side, scaled to the hull ---- */
+    const freeWorld = spawn.clearRadius * level.levelScale;
+    const fit = hullRadius * CAMERA_DISTANCE_HULL_RADII;
+
+    const up = new THREE.Vector3(0, 1, 0);
+    const side = new THREE.Vector3().crossVectors(nose, up);
+    if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+
+    controls.target.copy(spawn.position);
+    /* Rear, side and up offsets are combined into one direction so the total
+       camera-to-ship distance is exactly `fit`, whatever the ship's size. */
+    const startDir = new THREE.Vector3()
+      .addScaledVector(nose, -1)
+      .addScaledVector(side, CAMERA_SIDE_OFFSET)
+      .addScaledVector(up, CAMERA_UP_OFFSET)
+      .normalize();
+    camera.position.copy(spawn.position).addScaledVector(startDir, fit);
+
+    /* Shift camera and target right together: the view direction stays the
+       same, and the ship draws slightly left of the screen centre. */
+    const lateral = hullRadius * CAMERA_SIDE_SHIFT;
+    const viewRight = new THREE.Vector3()
+      .crossVectors(startDir.clone().negate(), up);
+    if (viewRight.lengthSq() < 1e-6) viewRight.set(1, 0, 0);
+    viewRight.normalize();
+    camera.position.addScaledVector(viewRight, lateral);
+    controls.target.addScaledVector(viewRight, lateral);
+
+    camera.near = Math.max(0.01, hullRadius * 0.02);
+    camera.far = Math.max(level.bounds.radius * level.levelScale * 8, fit * 24, 1);
+    camera.updateProjectionMatrix();
+
+    /* Zoom limits: 20% of the camera-to-ship distance either side of the
+       starting shot, so min = 80% and max = 120% of that distance. */
+    const zoomBase = camera.position.distanceTo(controls.target);
+    controls.minDistance = zoomBase * (1 - CAMERA_ZOOM_FRACTION);
+    controls.maxDistance = zoomBase * (1 + CAMERA_ZOOM_FRACTION);
+    /* Wall rules: the ship keeps the max zoom-in distance off the rock; the
+       camera may zoom in to the same distance, then the ship stops. */
+    level.shipClearance = controls.minDistance;
+    level.wallSkin = hullRadius * CAMERA_WALL_SKIN_FRACTION;
+    /* The hull spawns near the rock, so pull the camera in if the rock is
+       behind it before the first frame. */
+    controls.enabled = true;
+    controls.update();
+    clampCameraToWalls();
+
+    /* A cave reads dark; the fog stops the far crust from showing as a rim. */
+    const fogScale = band ? freeWorld : radius * level.levelScale;
+    scene.fog = new THREE.FogExp2(0x02040a, 0.55 / Math.max(1e-3, fogScale));
+
+    /* ---- pilot it with the record's own controls ---- */
+    const ctl = level.shipControl ?? {};
+    pilot = new ShipController({
+      shipGroup: hitbox,
+      shipMesh: level.shipMesh,
+      camera,
+      controls,
+      domElement: renderer.domElement,
+      forwardAxis: ctl.forwardAxis
+        ? new THREE.Vector3(ctl.forwardAxis.x, ctl.forwardAxis.y, ctl.forwardAxis.z)
+        : level.shipForward.clone(),
+      rollAxis: ctl.rollAxis,
+      acceleration: ctl.acceleration,
+      damping: ctl.damping,
+      turnSpeed: ctl.turnSpeed,
+      bankAngle: ctl.bankAngle,
+      speedMultiplier: level.shipSpeedMultiplier,
+      framingLateral: lateral,
+      resolveMove: constrainPilotMove,
+      resolveCamera: clampCameraToWalls,
+    }).attach();
+
+    level.spawn = {
+      ...spawn,
+      world: { x: spawn.position.x, y: spawn.position.y, z: spawn.position.z },
+      scale: 1,
+      hullRadius,
+      levelScale: level.levelScale,
+      volumes: { ...level.volumes },
+    };
+    return level.spawn;
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Wall detection: ship clearance and camera clipping
+   * ---------------------------------------------------------------- */
+
+  const _wallRay = new THREE.Raycaster();
+  const _wallProj = new THREE.Vector3();
+  const _wallClosest = new THREE.Vector3();
+  const _wallDir = new THREE.Vector3();
+  const _wallCamDir = new THREE.Vector3();
+  const _wallCamEnd = new THREE.Vector3();
+  const _wallCandidates = [];
+
+  /**
+   * Nearest rock hit along a ray, tested against the real cave meshes.
+   * Caverns whose world sphere the ray misses are skipped first, so only the
+   * one or two nearby caverns are ever ray-tested.
+   */
+  function castWall(origin, direction, maxDistance) {
+    if (!level.wallCaves.length || !(maxDistance > 0)) return null;
+    _wallRay.near = 0;
+    _wallRay.far = maxDistance;
+    _wallRay.set(origin, direction);
+    _wallCandidates.length = 0;
+    for (const cave of level.wallCaves) {
+      const t = THREE.MathUtils.clamp(
+        _wallProj.copy(cave.center).sub(origin).dot(direction),
+        0,
+        maxDistance,
+      );
+      _wallClosest.copy(origin).addScaledVector(direction, t);
+      if (_wallClosest.distanceTo(cave.center) > cave.radius) continue;
+      for (const mesh of cave.meshes) _wallCandidates.push(mesh);
+    }
+    if (!_wallCandidates.length) return null;
+    const hits = _wallRay.intersectObjects(_wallCandidates, false);
+    return hits.length ? hits[0] : null;
+  }
+
+  /**
+   * Shorten a ship step before it is applied:
+   *  - the hull stays `level.shipClearance` away from every rock mesh;
+   *  - the camera, at its max zoom-in distance, must not move into rock.
+   * The second rule is what stops all movement toward a wall once the camera
+   * has zoomed all the way in.
+   */
+  function constrainPilotMove(step, right, pilot) {
+    const length = step.length();
+    if (length < 1e-9) return;
+    const dir = _wallDir.copy(step).divideScalar(length);
+    let allowed = length;
+
+    const ship = pilot.shipGroup.position;
+    const shipHit = castWall(ship, dir, level.shipClearance + length + 1e-4);
+    if (shipHit) {
+      allowed = Math.min(allowed, Math.max(0, shipHit.distance - level.shipClearance));
+    }
+
+    _wallCamDir.copy(camera.position).sub(controls.target);
+    if (_wallCamDir.lengthSq() > 1e-12) {
+      _wallCamDir.normalize();
+      _wallCamEnd.copy(controls.target).addScaledVector(_wallCamDir, controls.minDistance);
+      const camHit = castWall(_wallCamEnd, dir, length + level.wallSkin);
+      if (camHit) {
+        allowed = Math.min(allowed, Math.max(0, camHit.distance - level.wallSkin));
+      }
+    }
+
+    if (allowed < length) {
+      const keep = allowed / length;
+      step.multiplyScalar(keep);
+      pilot.state.velocity.multiplyScalar(keep);
+      pilot.state.boostVelocity?.multiplyScalar(keep);
+    }
+  }
+
+  /**
+   * Pull the camera in to the nearest wall along the target → camera ray,
+   * never closer than the max zoom-in distance. Runs after orbit controls.
+   */
+  function clampCameraToWalls() {
+    _wallCamDir.copy(camera.position).sub(controls.target);
+    const distance = _wallCamDir.length();
+    if (distance < 1e-6) return;
+    _wallCamDir.divideScalar(distance);
+    const hit = castWall(controls.target, _wallCamDir, distance + level.wallSkin);
+    if (!hit) return;
+    const limit = Math.max(controls.minDistance, hit.distance - level.wallSkin);
+    if (limit < distance) {
+      camera.position.copy(controls.target).addScaledVector(_wallCamDir, limit);
+    }
+  }
+
+  /** No hull in the record: frame the whole level, as before. */
+  function frameLevel(radius) {
+    const r = radius * level.levelScale;
+    const halfFov = THREE.MathUtils.degToRad(camera.fov) / 2;
+    const distance = (r / Math.sin(halfFov)) * 1.15;
+
+    controls.target.set(0, 0, 0);
+    camera.position.set(0.42, 0.34, 0.84).normalize().multiplyScalar(distance);
+    camera.near = Math.max(0.01, r * 0.01);
+    camera.far = Math.max(camera.near + 1, distance * 12);
+    camera.updateProjectionMatrix();
+
+    controls.minDistance = distance * 0.05;
+    controls.maxDistance = distance * 6;
+    controls.enabled = true;
+    controls.update();
+  }
+
+  /** Pulse the glow of the core's emissive materials. */
+  function updateCorePulse(dt) {
+    if (!level.coreGlow.length) return;
+    level.corePulseTime += dt;
+    const t = level.corePulseTime;
+    for (const part of level.coreGlow) {
+      /* Peak glow is at least 1. */
+      const peak = Math.max(part.base, 1);
+      const wave = 0.62 + 0.38 * Math.sin(t * 2.6 + part.phase);
+      part.material.emissiveIntensity = peak * wave;
+    }
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Frame / resize / teardown
+   * ---------------------------------------------------------------- */
+
+  /** Spawn an expanding, fading ring of shrinking cubes. */
+  function spawnExplosion(position) {
+    const group = new THREE.Group();
+    group.name = 'explosion';
+    const cubes = [];
+    for (let i = 0; i < 18; i++) {
+      const size = 0.4 + Math.random() * 1.2;
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(size, size, size),
+        new THREE.MeshBasicMaterial({
+          color: 0xffaa44,
+          transparent: true,
+          opacity: 1,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      );
+      mesh.position.copy(position);
+      const dir = new THREE.Vector3(
+        Math.random() * 2 - 1,
+        Math.random() * 2 - 1,
+        Math.random() * 2 - 1,
+      );
+      if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0);
+      dir.normalize();
+      group.add(mesh);
+      cubes.push({ mesh, dir, speed: 10 + Math.random() * 16, scale: 1 });
+    }
+    scene.add(group);
+    level.explosions.push({ group, cubes, age: 0, life: 1.1 });
+  }
+
+  function updateExplosions(dt) {
+    for (let i = level.explosions.length - 1; i >= 0; i--) {
+      const ex = level.explosions[i];
+      ex.age += dt;
+      const t = Math.min(1, ex.age / ex.life);
+      for (const c of ex.cubes) {
+        c.mesh.position.addScaledVector(c.dir, c.speed * dt);
+        c.scale = Math.max(0, 1 - t);
+        c.mesh.scale.setScalar(c.scale);
+        c.mesh.material.opacity = Math.max(0, 1 - t);
+      }
+      if (t >= 1) {
+        ex.group.removeFromParent();
+        for (const c of ex.cubes) {
+          c.mesh.geometry.dispose();
+          c.mesh.material.dispose();
+        }
+        level.explosions.splice(i, 1);
+      }
+    }
+  }
+
+  function damageShield(amount) {
+    level.shieldHealth = Math.max(0, level.shieldHealth - amount);
+    const value = document.getElementById('hudShieldValue');
+    if (value) value.textContent = `${Math.round(level.shieldHealth)}%`;
+    const bar = document.getElementById('hudShieldBar');
+    if (bar) bar.style.width = `${level.shieldHealth}%`;
+  }
+
+  function destroyEnemy(enemy) {
+    enemy.dead = true;
+    if (!enemy.explosionPosition) enemy.explosionPosition = enemy.group.position.clone();
+  }
+
+  function pointToSegmentDistance(point, a, b) {
+    const ab = new THREE.Vector3().subVectors(b, a);
+    const t = THREE.MathUtils.clamp(new THREE.Vector3().subVectors(point, a).dot(ab) / Math.max(1e-9, ab.lengthSq()), 0, 1);
+    const closest = a.clone().addScaledVector(ab, t);
+    return closest.distanceTo(point);
+  }
+
+  function fireTurrets() {
+    if (!level.turrets.length || level.cargo.ammo <= 0) return;
+    level.cargo.ammo = Math.max(0, level.cargo.ammo - 1);
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir);
+    const target = camera.position.clone().addScaledVector(dir, 150);
+    for (const turret of level.turrets) {
+      const start = new THREE.Vector3();
+      turret.getWorldPosition(start);
+      const geometry = new THREE.BufferGeometry().setFromPoints([start.clone(), target.clone()]);
+      const material = new THREE.LineBasicMaterial({
+        color: 0x66ccff,
+        transparent: true,
+        opacity: 1,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const line = new THREE.Line(geometry, material);
+      line.frustumCulled = false;
+      line.renderOrder = 5;
+      scene.add(line);
+      level.bullets.push({ line, start: start.clone(), end: target.clone(), age: 0, life: 0.45, hit: false });
+    }
+  }
+
+  function updateBullets(dt) {
+    for (let i = level.bullets.length - 1; i >= 0; i--) {
+      const bullet = level.bullets[i];
+      bullet.age += dt;
+      const t = Math.min(1, bullet.age / bullet.life);
+      if (!bullet.hit) {
+        for (const enemy of level.enemies) {
+          const d = pointToSegmentDistance(enemy.group.position, bullet.start, bullet.end);
+          if (d <= enemy.bodyRadius + 2) {
+            enemy.health -= 10;
+            bullet.hit = true;
+            if (enemy.health <= 0) {
+              enemy.dead = true;
+              enemy.explosionPosition = enemy.group.position.clone();
+            }
+            break;
+          }
+        }
+      }
+      bullet.line.material.opacity = Math.max(0, 1 - t);
+      if (t >= 1) {
+        bullet.line.removeFromParent();
+        bullet.line.geometry.dispose();
+        bullet.line.material.dispose();
+        level.bullets.splice(i, 1);
+      }
+    }
+  }
+
+  function startFiring() {
+    level.firing = true;
+    level.fireCooldown = 0;
+    fireTurrets();
+    level.fireCooldown = 0.1;
+  }
+
+  function stopFiring() {
+    level.firing = false;
+    level.fireCooldown = 0;
+  }
+
+  function updateShield(dt) {
+    const shield = level.shield;
+    if (!shield) return;
+    if (level.shieldFlash > 0) {
+      level.shieldFlash = Math.max(0, level.shieldFlash - dt);
+      const k = level.shieldFlash / 1.6;
+      shield.material.opacity = k;
+      shield.scale.setScalar(1 + (1 - k) * 0.08);
+    } else {
+      shield.material.opacity = 0;
+    }
+  }
+
+  function update(dt) {
+    if (!level.spawn) {
+      controls.update();
+      return;
+    }
+
+    /* The controller moves the hull and carries the camera with it. */
+    pilot?.update(dt);
+    if (!pilot) controls.update();
+
+    /* Chamber link beams follow the cavern the ship is in. */
+    updateLinkMarkers(dt);
+    updateCorePulse(dt);
+    updateDebrisOrbits(dt);
+    updateShield(dt);
+
+    /* Firing. */
+    if (level.firing) {
+      level.fireCooldown -= dt;
+      if (level.fireCooldown <= 0) {
+        fireTurrets();
+        level.fireCooldown = 0.1;
+      }
+    }
+    updateBullets(dt);
+    updateExplosions(dt);
+
+    /* Enemies spin, flock and watch for the player; the radar sweeps. */
+    updateEnemies(dt);
+    updateRadar(dt);
+  }
+
+  function render() {
+    renderer.render(scene, camera);
+  }
+
+  function resize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    camera.aspect = w / h;
+    /* Re-derive the FOV so the 24 mm lens keeps its horizontal view. */
+    camera.setFocalLength(CAMERA_FOCAL_LENGTH_MM);
+  }
+
+  /** Drop the loaded level but keep the module and its orbit controls alive. */
+  function unload() {
+    resetLevel();
+    scene.fog = null;
+  }
+
+  function dispose() {
+    unload();
+    orbitGlowMaterial?.map?.dispose?.();
+    orbitGlowMaterial?.dispose?.();
+    orbitGlowMaterial = null;
+    controls.dispose();
+  }
+
+  /** The loaded record and everything the level built from it. */
+  function getLevel() {
+    return level;
+  }
+
+  /** The hull's controller while the level is being flown, else null. */
+  function getPilot() {
+    return pilot;
+  }
+
+  /** The radar's live state: { active, elapsed, progress, radius, maxRadius }. */
+  function getRadar() {
+    return radar;
+  }
+
+  /** The enemies in the play volume. */
+  function getEnemies() {
+    return level.enemies;
+  }
+
+  return {
+    scene,
+    camera,
+    controls,
+    load,
+    unload,
+    update,
+    render,
+    resize,
+    dispose,
+    getLevel,
+    getPilot,
+    getRadar,
+    getEnemies,
+    startFiring,
+    stopFiring,
+    getCargo: () => level.cargo,
+    getShieldHealth: () => level.shieldHealth,
+  };
+}

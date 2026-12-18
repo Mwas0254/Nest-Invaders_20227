@@ -6,13 +6,29 @@
  * measured in the camera's own frame, so W always pushes the ship away from the
  * viewer. The ship drifts on unless damped, and the camera is locked to it: the
  * camera is translated by the ship's own displacement each frame, so the orbit
- * distance the player picked with the middle mouse button is preserved while
- * the ship flies.
+ * distance the player picked with the mouse is preserved while the ship flies.
  */
 
 import * as THREE from 'three';
 
 const THRUST_KEYS = new Set(['w', 'a', 's', 'd']);
+
+/* Space boost: a quick push along the direction of travel that fades fast. */
+const BOOST_SPEED = 55;          // m/s added along the travel direction
+const BOOST_DECAY = 0.92;        // boost speed kept per 1/60 s
+const BOOST_DURATION = 0.35;     // s the bars drains after one press
+const BOOST_DRAIN_SECONDS = 0.8; // s of boost to empty a full bar
+const BOOST_REFILL_SECONDS = 6;  // s to refill an empty bar
+const BOOST_PROBE_LENGTH = 3;    // m path probe against walls before boosting
+
+/* Dev speed multiplier limits: thrust and boost scale by the same factor. */
+const SPEED_MULTIPLIER_MIN = 0.1;
+const SPEED_MULTIPLIER_MAX = 5;
+const clampSpeedMultiplier = (value) => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(SPEED_MULTIPLIER_MAX, Math.max(SPEED_MULTIPLIER_MIN, n));
+};
 
 export class ShipController {
   constructor({
@@ -23,15 +39,22 @@ export class ShipController {
     domElement,
     forwardAxis = new THREE.Vector3(1, 0, 0),
     rollAxis = 'z',
-    acceleration = 40.0,
+    acceleration = 80.0,
     damping = 0.96,
     turnSpeed = 3.5,
     bankAngle = 0.4,
+    speedMultiplier = 1,
+    framingLateral = 0,
+    resolveMove = null,
+    resolveCamera = null,
   }) {
     this.shipGroup = shipGroup;
     this.shipMesh = shipMesh;
     this.camera = camera;
     this.controls = controls;
+    this.framingLateral = framingLateral;
+    this.resolveMove = resolveMove;
+    this.resolveCamera = resolveCamera;
     this.domElement = domElement;
 
     this.forwardAxis = forwardAxis.clone().normalize();
@@ -44,7 +67,12 @@ export class ShipController {
       damping,
       turnSpeed,
       bankAngle,
+      speedMultiplier: clampSpeedMultiplier(speedMultiplier),
       currentBank: 0,
+      boostVelocity: new THREE.Vector3(),
+      boostCharge: 1,
+      boostActive: 0,
+      boostDepleted: false,
     };
 
     /* Key states, normalised to lowercase. */
@@ -57,7 +85,12 @@ export class ShipController {
     this._right = new THREE.Vector3();
     this._thrust = new THREE.Vector3();
     this._move = new THREE.Vector3();
+    this._step = new THREE.Vector3();
     this._targetQuat = new THREE.Quaternion();
+    this._boostDir = new THREE.Vector3();
+    this._boostProbe = new THREE.Vector3();
+    this._boostVelSaved = new THREE.Vector3();
+    this._boostVelSaved2 = new THREE.Vector3();
 
     /* ---- input handlers ---- */
 
@@ -66,6 +99,11 @@ export class ShipController {
       const tag = event.target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       const key = String(event.key || '').toLowerCase();
+      if (key === ' ' || key === 'spacebar') {
+        event.preventDefault();
+        if (!event.repeat) this.tryBoost();
+        return;
+      }
       if (!THRUST_KEYS.has(key)) return;
       this.keys.add(key);
     };
@@ -104,6 +142,43 @@ export class ShipController {
     this.keys.clear();
   }
 
+  /** Set the dev speed multiplier (clamped to 0.1–5). Returns the new value. */
+  setSpeedMultiplier(value) {
+    this.state.speedMultiplier = clampSpeedMultiplier(value);
+    return this.state.speedMultiplier;
+  }
+
+  /**
+   * Space pressed: push the ship along its direction of travel if the bar has
+   * charge and the path ahead is clear of walls.
+   */
+  tryBoost() {
+    if (!this.enabled) return;
+    const s = this.state;
+    if (s.boostDepleted || s.boostCharge <= 0) return;
+
+    /* Direction of travel: current velocity, or the nose when parked. */
+    const dir = this._boostDir;
+    if (s.velocity.lengthSq() > 0.25) dir.copy(s.velocity).normalize();
+    else dir.copy(this.forwardAxis).applyQuaternion(this.shipGroup.quaternion).normalize();
+
+    /* Only boost where the path is allowed: test the same wall rules. */
+    if (this.resolveMove) {
+      this.camera.getWorldDirection(this._forward);
+      const right = this._right.crossVectors(this._forward, this.camera.up).normalize();
+      const probe = this._boostProbe.copy(dir).multiplyScalar(BOOST_PROBE_LENGTH);
+      this._boostVelSaved.copy(s.velocity);
+      this._boostVelSaved2.copy(s.boostVelocity);
+      this.resolveMove(probe, right, this);
+      s.velocity.copy(this._boostVelSaved);
+      s.boostVelocity.copy(this._boostVelSaved2);
+      if (probe.length() < BOOST_PROBE_LENGTH * 0.95) return;
+    }
+
+    s.boostVelocity.addScaledVector(dir, BOOST_SPEED * s.speedMultiplier);
+    s.boostActive = BOOST_DURATION;
+  }
+
   /** Direction the held keys push the ship in, in the camera's frame. */
   thrustDirection(target = this._thrust) {
     this.camera.getWorldDirection(this._forward);
@@ -123,7 +198,22 @@ export class ShipController {
     if (!this.enabled) return;
 
     const delta = Math.min(dt, 0.05);
-    const { velocity } = this.state;
+    const bs = this.state;
+    const { velocity } = bs;
+
+    /* ---- boost bar: drain while boosting, refill only when empty ---- */
+    if (bs.boostActive > 0) {
+      bs.boostCharge = Math.max(0, bs.boostCharge - delta / BOOST_DRAIN_SECONDS);
+      bs.boostActive = Math.max(0, bs.boostActive - delta);
+      if (bs.boostCharge <= 0) {
+        bs.boostActive = 0;
+        bs.boostDepleted = true;
+        bs.boostVelocity.set(0, 0, 0);
+      }
+    } else if (bs.boostDepleted) {
+      bs.boostCharge = Math.min(1, bs.boostCharge + delta / BOOST_REFILL_SECONDS);
+      if (bs.boostCharge >= 1) bs.boostDepleted = false;
+    }
 
     /* ---- camera-relative WASD thrust ---- */
     const forward = this._forward;
@@ -140,12 +230,19 @@ export class ShipController {
 
     if (thrusting) {
       thrust.normalize();
-      velocity.addScaledVector(thrust, this.state.acceleration * delta);
+      velocity.addScaledVector(
+        thrust,
+        this.state.acceleration * this.state.speedMultiplier * delta,
+      );
     }
 
-    /* ---- drift, then arcade drag (frame-rate independent) ---- */
-    this.shipGroup.position.addScaledVector(velocity, delta);
+    /* ---- drift + boost, then arcade drag (frame-rate independent) ---- */
+    this._step.copy(velocity).add(bs.boostVelocity).multiplyScalar(delta);
+    /* Wall rules may shorten or cancel this step (ship clearance, camera). */
+    if (this.resolveMove) this.resolveMove(this._step, right, this);
+    this.shipGroup.position.add(this._step);
     velocity.multiplyScalar(Math.pow(this.state.damping, delta * 60));
+    bs.boostVelocity.multiplyScalar(Math.pow(BOOST_DECAY, delta * 60));
 
     /* ---- orientation: only while under thrust, so a parked ship is free to
        inspect from any orbit angle ---- */
@@ -167,8 +264,13 @@ export class ShipController {
     /* ---- camera follow lock: carry the camera along with the ship ---- */
     this._move.subVectors(this.shipGroup.position, this.previousPos);
     this.camera.position.add(this._move);
-    this.controls.target.copy(this.shipGroup.position);
+    /* Target stays shifted right of the hull, so the ship sits left of the
+       reticle while the view direction stays parallel to the ship's course. */
+    this.controls.target
+      .copy(this.shipGroup.position)
+      .addScaledVector(right, this.framingLateral);
     this.controls.update();
+    if (this.resolveCamera) this.resolveCamera(this);
     this.previousPos.copy(this.shipGroup.position);
   }
 }

@@ -43,7 +43,82 @@ jointMesh.js       merges many pieces into one vertex-coloured mesh
 motherSphere.js    the displaced, textured mother surface
 names.js           hive / ship name generators
 ship.js            hull specs, hull build, hitbox build
-shipController.js  WASD thrust + roll for the flown hull
+shipController.js  WASD thrust + roll for the flown hull. Nothing constructs it
+                   with its own numbers: the selection module puts the hull's
+                   control envelope in the record (`shipControl`) and both the
+                   flight screen and the level builder build their controller
+                   from it.
+flightMinimap.js   the flight screen's corner minimap: a floating copy of the
+                   saved joint mesh, spinning and bobbing in its own viewport
+
+levelBuilder.js                            (client module)
+  Module: "level builder".
+  Consumes the selection record and builds the stage after the flight: a new
+  black scene, the saved joint mesh spawned at its centre, and one enclosed
+  cave interior per child sphere, built around that child's centre at its
+  radius.
+
+  Scale: the hive is baked in km while the yard's hull is model-sized, so the
+  level is scaled off the hull instead of shrinking the ship. Scaling uses a
+  ratio of volumes: dungeon volume (all child-sphere rooms) to ship volume
+  (the hull's bounding box) is `DUNGEON_TO_SHIP_VOLUME` = 26,509:1, which is
+  about 29.82× the hull in each linear direction. The whole level root (saved
+  mesh, child spheres, caves) is scaled by that factor, s = cbrt(26,509 ×
+  shipVolume / dungeonVolume). The hull keeps scale 1 and joins the scene
+  directly, so in the level it is a real object between real walls.
+  `level.levelScale` reports the factor and `level.volumes` reports the ship,
+  baked dungeon and world dungeon volumes and their actual ratio.
+
+  Camera lens: the level camera is a 24 mm lens on a full-frame 36 mm sensor
+  (`CAMERA_FOCAL_LENGTH_MM`, `CAMERA_FILM_GAUGE_MM`). Three.js derives the FOV
+  from it, and resize re-applies it so the horizontal view stays 24 mm.
+
+  Spawn: the cavern whose centre is nearest `level.entryPoint` (the route's
+  first child sphere). Along a random direction from that centre,
+  `wallSpawnRadial` steps inward from `clearRadius` and picks the farthest
+  point that keeps the full ship wall clearance, so the hull starts as close
+  to the rock as the wall rules allow. The nose (+X) is aimed at the cave
+  centre. The spawn seed is derived from the hive, logged, and exposed as
+  `level.spawn`. The camera is clamped to walls before the first frame.
+
+  Camera start: on level load the camera is placed behind, above and slightly
+  to the side of the stern at `CAMERA_DISTANCE_HULL_RADII` (6) times the
+  hull's bounding radius, so every ship fills the same part of the 24 mm view
+  (the reference is a third-person shot from about 26° above the stern).
+  Camera and target are then shifted `CAMERA_SIDE_SHIFT` (0.56) hull radii to
+  the right, so the ship draws left of the screen centre while the view
+  direction stays parallel to the course. `ShipController` keeps that lateral
+  offset on its target while flying.
+
+  Piloting: the hull is flown by a ShipController built from the record's
+  `shipControl` envelope — the same thrust, drift, turn and bank the flight
+  screen used — so W A S D works in the cave. `getPilot()` returns it.
+
+  Camera walls: the camera raycasts the real rock meshes. If rock lies
+  between the camera and the ship, the camera pulls in to just before the
+  rock, down to the max zoom-in distance, and orbiting into rock pulls it in
+  the same way. A dark exponential fog at the cavern's scale keeps the far
+  crust from reading as a rim.
+
+  Driven with load / update / render / resize / dispose; the app enters it on
+  Enter during the flight. `load(selection, { onProgress })` is asynchronous:
+  it splits the build into stages (record, saved mesh, one cave per child,
+  scaling + ship spawn) with a painted frame between each, and calls
+  `onProgress(percent, note)` from 0 to 100 so the flight screen's load bar can
+  report how much of the level is loaded.
+
+caveInteriorBuilder.js
+  Reusable cave *interior* builder (pure Three.js geometry): a lumpy rock
+  crust that is rendered from the inside (back faces) at 0.88–0.995 R,
+  stalactite cones and boulders growing inward from it, and faintly glowing
+  specks on the rock. One master R per structure, every other size expressed
+  as a ratio of it. A seed drives the whole build: the level builder gives each
+  child sphere its own unique seed (shown in dev_console as
+  `cave seeds · C1 … · C2 …`) so regenerating a level reproduces every cave
+  exactly. `group.userData.cave` reports `R`, `shellRadius` (the child sphere
+  wall), `structureRadius`, `shellGap` and — what actually matters in the level
+  — `clearRadius`: the free space at the middle, after the innermost formation.
+  The level builder places the ship and clamps the camera against it.
 
 FUTURE MODULES
   The selection module runs on the client. Anything added after it that needs
@@ -88,6 +163,11 @@ The module never imports app.js and never touches the flight scene.
                                          //   material) — safe to move, fade or
                                          //   dispose in the next module
 
+    childCenters:  [{ x, y, z, r }],     // the route's child spheres: centre and
+                                         //   radius, the level's cave anchors
+    grandchildCenters: [{ x, y, z, r }], // the route's grandchild spheres, also
+                                         //   cave anchors and spawn rooms
+
     shipName:      string | null,        // e.g. "GILDED TALON 99"
     shipClass:     "A" | "B" | "C" | null,
     shipSpeed:     number | null,        // km/s
@@ -96,6 +176,19 @@ The module never imports app.js and never touches the flight scene.
     shipMesh:      THREE.Group | null,   // the hull, recentred inside the hitbox
     shipHitbox:    THREE.Mesh | null,    // invisible box enclosing the hull;
                                          //   the body that gets flown
+    shipForward:   { x, y, z },          // the hull's nose axis in its own space
+                                         //   (+X for every yard hull)
+    shipSize:      { x, y, z } | null,   // full hull bounds, for aiming and
+                                         //   framing the level camera
+
+    shipControl:   {                     // how this hull is flown; the flight
+      forwardAxis: { x, y, z },          //   screen and the level builder both
+      rollAxis:    'x',                  //   build their ShipController from
+      acceleration: 80,                  //   these numbers
+      damping:      0.96,
+      turnSpeed:    3.5,
+      bankAngle:    0.4,
+    },
   }
 
 Notes for consumers:
@@ -103,5 +196,96 @@ Notes for consumers:
   - savedMesh carries baked vertex colours: white-ish hive colours plus the
     route's blue → red. savedMeshCopy is what the yard preview displays.
   - shipMesh is parented to shipHitbox. Reparent the hitbox to keep both.
+  - childCenters is in the same baked space as savedMesh; the level builder
+    places the ship in that space too.
+  - shipForward and shipSize are what the level builder uses to point the nose
+    at the chosen child's centre and to frame the camera behind the hull.
+  - shipControl is the hull's flight envelope, presented here beside the other
+    named objects so no stage has to re-invent the ship's handling.
   - Values are null until the matching step is done: savedMesh* after "Lock in",
     ship* after a hull has been rolled, all of it after "Lock ship in".
+
+
+4. THE LEVEL BUILDER'S SHIP SPAWN, SCALE AND PILOT
+------------------------------------------------
+
+  level.spawn (also `getLevel().spawn`) records where the ship landed:
+
+    {
+      caveIndex,        // which cave (index into level.caves), -1 fallback
+      child,            // that cave's { x, y, z, r }
+      center,           // the child's centre, baked hive space
+      direction,        // unit direction out from that centre
+      radial,           // distance from the centre to the ship, baked units
+      radius,           // the child sphere radius R
+      clearRadius,      // that cave's free radius (baked units)
+      baked,            // ship position, baked hive space
+      position,         // ship position in the level scene's world space
+      world,            // same point, as plain numbers
+      scale,            // the hull's scale: always 1
+      hullRadius,       // half the hull's bounding diagonal
+      levelScale,       // how much the level meshes were scaled up
+      volumes,          // { ship, dungeonBaked, dungeonWorld, ratio }
+    }
+
+  The hull keeps its own scale; instead the level root is scaled so dungeon
+  volume ÷ ship volume = 26,509:1 for the single child or grandchild room the
+  ship spawns in (not the sum of all rooms). The camera starts behind and
+  above the stern at a distance scaled to the hull (6× its bounding radius),
+  shifted to the side per `CAMERA_SIDE_SHIFT`, and the orbit controls target
+  the hull.
+
+  Piloting: `getPilot()` returns the ShipController built from `shipControl`.
+  W A S D thrusts in the camera's frame exactly as the flight screen does.
+
+  Walls: ship and camera raycast the real rock meshes (crust, stalactites,
+  boulders) of every cavern, skipping caverns whose world sphere the ray
+  misses. The ship keeps the max zoom-in distance (80% of the starting
+  camera-to-ship distance) off every wall. If rock lies between the camera and
+  the ship, the camera pulls in to just before the rock, down to the max
+  zoom-in distance. At that limit, ship steps that would push the camera into
+  rock are cancelled, so nothing moves toward the wall.   Orbiting the camera
+  into a wall also pulls it in to the wall (or to the zoom-in limit).
+
+  Core: `3dmodels/core_1.glb` is loaded with `GLTFLoader` (vendored under
+  `vendor/jsm/loaders/`) and placed at the very centre of the cavern the ship
+  spawned into. It is added to the scene, not `levelRoot`, so it keeps its own
+  scale: its largest side is `CORE_DIAMETER_HULL_RADII` (2.4) times the hull's
+  bounding radius, times `CORE_MODEL_SCALE` (5), so 12 hull radii. It is
+  recentred on its own bounds. `level.core` holds the group.
+
+  Pause menu: in the level, Esc or the HUD Esc button opens the floating
+  `#pauseMenu` and freezes the level (no updates, ship input cleared).
+  "Return to mission" resumes; "Abort mission" calls `levelBuilder.unload()`,
+  hides the HUD, restores the dock and calls `screen.returnToHive()` to go back
+  to the hive select menu.
+
+  Spawn point: the ship spawns in the cavern of the picked entry point (the
+  cave whose centre is nearest `level.entryPoint`). Along a random direction
+  from that centre, `wallSpawnRadial` starts at `clearRadius × levelScale` and
+  steps inward in 24 steps. At each point `wallWithin` casts 14 probe rays
+  (6 axes + 8 diagonals) and the farthest point with no rock within
+  `shipClearance` is chosen, so the hull starts as close to the wall as the
+  wall rules allow. Fallback is the cave centre. The camera is clamped to
+  walls before the first frame.
+
+
+5. THE FLIGHT SCREEN'S HUD
+--------------------------
+
+Two shell elements belong to the flight stage only:
+
+  .load-panel (#loadPanel)   sits where the menu sits, top left, with a
+                             percentage and a bar. It is shown as the flight
+                             begins and follows the level builder's
+                             `onProgress` as the player teleports (Enter). It is
+                             hidden once the black hand-over sheet is up.
+
+  .minimap (#flightMinimap)  bottom right, a card with its own small WebGL
+                             viewport run by flightMinimap.js. It shows the
+                             record's `savedMeshCopy` (or `savedMesh` if no copy
+                             was recorded) with the picked entry bead, turning
+                             slowly and bobbing. It is shown on entering the
+                             flight and hidden at the level hand-over. While it
+                             is up, `body.minimap-open` lifts the dev_console
+                             above it, the same way the joint preview does.
