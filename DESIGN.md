@@ -10,7 +10,8 @@ detail, because the ship is the object every later stage depends on.
 
 ## 1. The big picture
 
-The game is one browser page (`index.html`) driven by one frame loop in
+`index.html` is the home page, `leaderboard.html` is the placeholder leaderboard,
+and the game is one browser page (`game.html`) driven by one frame loop in
 `app.js`. There are four stages in a straight line:
 
 ```
@@ -59,7 +60,10 @@ tab comes back.
 
 | File | Role |
 |---|---|
-| `index.html` | Markup only: canvas, menus, dev console, HUD, pause menu, load bar, banner, minimap card. Uses an import map for `three` and `three/addons/`. |
+| `index.html` | Home page: asteroid field background (`textures/home-bg.webp`) fitted to the screen, neon Play game (`game.html`) and Leaderboard (`leaderboard.html`) buttons on the left, and the helmet crest (`textures/home-crest.webp`) on the right. |
+| `leaderboard.html` | Static leaderboard placeholder: sample rows with name, dive time and best loot. Styled by `home.css`. |
+| `home.css` | Styles for the home and leaderboard pages. |
+| `game.html` | Game markup only: canvas, menus, dev console, HUD, pause menu, load bar, banner, minimap card. Uses an import map for `three` and `three/addons/`. |
 | `styles.css` | All styling. |
 | `app.js` | App shell, renderer, stage machine, flight scene, level pause/abort, resize, frame loop. |
 | `dungeonShipSelectionScreen.js` | Hive finder + ship yard (the biggest module). |

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hive finder · 50 km sphere</title>
+  <link rel="icon" href="./favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="./favicon-16x16.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/build/three.module.js",
+        "three/addons/": "./vendor/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="teleport-banner" id="teleportBanner" role="status" aria-live="polite" hidden>
+    <span class="teleport-kicker">lock acquired</span>
+    <p class="teleport-text" id="teleportText">locking on to —, awaiting teleport, remain seated.....</p>
+  </div>
+
+  <section class="load-panel" id="loadPanel" aria-label="Level load status" hidden>
+    <div class="load-head">
+      <span class="load-kicker">level build</span>
+      <span class="load-pct" id="loadPct">0%</span>
+    </div>
+    <div class="load-track" id="loadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <span class="load-fill" id="loadFill"></span>
+    </div>
+    <p class="load-note" id="loadNote">assets · idle</p>
+  </section>
+
+  <div class="level-fade" id="levelFade" aria-hidden="true"></div>
+
+  <div class="dock">
+    <section class="panel" id="hivePanel" aria-label="Hive finder menu">
+      <div class="panel-head">
+        <h1>Hive finder</h1>
+        <span class="badge">R 50 km</span>
+      </div>
+      <p class="panel-sub">Seeded child spheres grown until contact · click an entry point</p>
+
+      <dl class="stats">
+        <div class="stat-wide"><dt>hive name</dt><dd id="statHiveName">—</dd></div>
+        <div><dt>seeds</dt><dd id="statSeeds">—</dd></div>
+        <div><dt>entry pts</dt><dd id="statEntries">—</dd></div>
+        <div><dt>loot chamber</dt><dd id="statLoot">—</dd></div>
+      </dl>
+
+      <button class="btn" id="searchBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2M20 11V5m0 6h-6"/></svg>
+        <span>Search</span>
+        <small>new hive</small>
+      </button>
+
+      <label class="switch">
+        <input id="xrayToggle" type="checkbox" />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">X-ray mode</span>
+      </label>
+
+      <label class="switch">
+        <input id="childLinkToggle" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">Child links <i class="swatch green"></i></span>
+      </label>
+
+      <label class="switch">
+        <input id="grandLinkToggle" type="checkbox" checked />
+        <span class="track"><span class="thumb"></span></span>
+        <span class="switch-text">Loot links <i class="swatch purple"></i></span>
+      </label>
+    </section>
+
+    <section class="submenu" id="entryActions" aria-label="Entry point actions" hidden>
+      <p class="submenu-title">entry point <span id="entryCoord">—</span></p>
+      <button class="action-btn lock" id="lockBtn" type="button">Lock in</button>
+      <button class="action-btn continue" id="continueBtn" type="button">Continue to explore</button>
+    </section>
+
+    <section class="panel yard" id="yardPanel" aria-label="Ship yard menu" hidden>
+      <div class="panel-head">
+        <button class="back-btn" id="yardBackBtn" type="button" aria-label="Back to map exploration">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <h1>Ship yard</h1>
+        <span class="badge" id="shipClassBadge">CLASS A</span>
+      </div>
+
+      <p class="yard-sub">
+        locked hive <b id="yardHive">—</b>
+        <span class="yard-coord" id="yardEntry">—</span>
+      </p>
+
+      <dl class="ship-stats">
+        <div><dt>ship class</dt><dd id="shipClass">—</dd></div>
+        <div class="stat-wide"><dt>ship name</dt><dd id="shipName">—</dd></div>
+        <div><dt>ship speed</dt><dd id="shipSpeed">—</dd></div>
+        <div><dt>ship shield</dt><dd id="shipShield">—</dd></div>
+      </dl>
+
+      <button class="btn" id="newShipBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.2M20 11V5m0 6h-6"/></svg>
+        <span>New ship</span>
+        <small>reroll</small>
+      </button>
+    </section>
+
+    <button class="btn lock-ship" id="lockShipBtn" type="button" hidden>
+      <span>Lock ship in</span>
+    </button>
+  </div>
+
+  <section class="dev-console" id="devConsole" aria-label="Developer console">
+    <div class="dev-head">
+      <span class="dev-title">dev_console</span>
+      <span class="dev-state" id="devState">off</span>
+      <button class="dev-power" id="devToggle" type="button" aria-pressed="false" aria-label="Toggle developer console">
+        <span class="dev-knob"></span>
+      </button>
+    </div>
+
+    <div class="dev-body" id="devBody" hidden>
+      <label class="dev-row" id="devRowDisplacement">
+        <span class="dev-label">displacement <b id="devDisplacementValue">2.5</b></span>
+        <input id="devDisplacement" type="range" min="0" max="10" step="0.1" value="2.5" />
+      </label>
+      <label class="dev-row" id="devRowOpacity">
+        <span class="dev-label">texture opacity <b id="devOpacityValue">0.62</b></span>
+        <input id="devOpacity" type="range" min="0" max="1" step="0.01" value="0.62" />
+      </label>
+      <label class="dev-row" id="devRowSpeed" hidden>
+        <span class="dev-label">ship speed <b id="devSpeedValue">1.00×</b></span>
+        <input id="devSpeed" type="range" min="0.25" max="3" step="0.05" value="1" />
+      </label>
+      <button class="dev-lock" id="devLock" type="button" aria-pressed="false">Lock in values</button>
+      <p class="dev-readout" id="devLocked">held · —</p>
+      <p class="dev-readout" id="devPath">path · —</p>
+      <p class="dev-readout" id="devJoints">joints saved · 0</p>
+      <p class="dev-readout" id="devSeeds">cave seeds · —</p>
+    </div>
+  </section>
+
+  <aside class="joint-preview" id="jointMini" aria-label="Saved joint mesh" hidden>
+    <canvas id="jointMiniCanvas"></canvas>
+    <div class="joint-preview-meta">
+      <span class="joint-preview-kicker">joint saved</span>
+      <span class="joint-preview-name" id="jointMiniName">—</span>
+      <span class="joint-preview-legend">
+        <i class="joint-dot entry"></i>entry
+        <i class="joint-dot heart"></i>heart
+      </span>
+    </div>
+  </aside>
+
+  <aside class="minimap" id="flightMinimap" aria-label="Saved mesh minimap" hidden>
+    <canvas id="minimapCanvas"></canvas>
+    <div class="minimap-meta">
+      <span class="minimap-kicker">minimap</span>
+      <span class="minimap-name" id="minimapName">—</span>
+    </div>
+  </aside>
+
+  <!-- In-game HUD placeholders, shown only while flying in the level. -->
+  <div class="level-hud" id="levelHud" aria-hidden="true" hidden>
+    <section class="hud-panel hud-vitals" aria-label="Ship status">
+      <div class="hud-vital hud-vital--health">
+        <span class="hud-vital-icon">
+          <svg class="hud-icon" viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M16 2.5c3.4 3 5.3 7.4 5.6 12.6l4.4 4.4-6-1.3-1.4 6.3L16 21l-2.6 3.5-1.4-6.3-6 1.3 4.4-4.4C10.7 9.9 12.6 5.5 16 2.5z"/>
+            <circle cx="16" cy="13" r="2.2"/>
+          </svg>
+        </span>
+        <div class="hud-vital-body">
+          <div class="hud-vital-head">
+            <span class="hud-vital-label">hull health</span>
+            <b class="hud-vital-value" id="hudHealthValue">100%</b>
+          </div>
+          <div class="hud-bar"><span class="hud-bar-fill hud-bar-fill--health" id="hudHealthBar" style="width: 100%"></span></div>
+        </div>
+      </div>
+
+      <div class="hud-vital hud-vital--shield">
+        <span class="hud-vital-icon">
+          <svg class="hud-icon" viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M16 2.5l10.5 4v8.3c0 6.6-4.2 11.3-10.5 14.7C9.7 26.1 5.5 21.4 5.5 14.8V6.5z"/>
+            <path d="M16 9.2l4.2 5.3-4.2 8-4.2-8z"/>
+          </svg>
+        </span>
+        <div class="hud-vital-body">
+          <div class="hud-vital-head">
+            <span class="hud-vital-label">shield</span>
+            <b class="hud-vital-value" id="hudShieldValue">100%</b>
+          </div>
+          <div class="hud-bar"><span class="hud-bar-fill hud-bar-fill--shield" id="hudShieldBar" style="width: 100%"></span></div>
+        </div>
+      </div>
+
+      <div class="hud-vital hud-vital--boost" id="hudBoostRow">
+        <span class="hud-vital-icon">
+          <svg class="hud-icon" viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M18.5 2.5L7 18h7.5L12.5 29.5 25 13h-8z"/>
+          </svg>
+        </span>
+        <div class="hud-vital-body">
+          <div class="hud-vital-head">
+            <span class="hud-vital-label">boost <kbd class="hud-key">space</kbd></span>
+            <b class="hud-vital-value hud-vital-value--boost" id="hudBoostValue">100%</b>
+          </div>
+          <div class="hud-bar"><span class="hud-bar-fill hud-bar-fill--boost" id="hudBoostBar" style="width: 100%"></span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="hud-ammo" id="hudAmmo" aria-label="Ammo">
+      <span class="hud-ammo-indicator" id="hudAmmoIndicator" aria-hidden="true"></span>
+      <div class="hud-ammo-row ammo-a">
+        <span class="ammo-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2L4.5 13.5h6L9 22l9.5-12h-6z"/></svg>
+        </span>
+        <span class="ammo-meta"><small>pulse</small><b id="hudAmmoPulse">500</b></span>
+      </div>
+      <div class="hud-ammo-row ammo-b">
+        <span class="ammo-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c2.8 2.2 4.2 5.6 4.2 9.6v1.6l3.3 3.3h-3.8v3.2L12 17.4l-3.7 2.3v-3.2H4.5l3.3-3.3v-1.6C7.8 7.6 9.2 4.2 12 2z"/><circle cx="12" cy="9.6" r="1.3"/></svg>
+        </span>
+        <span class="ammo-meta"><small>missile</small><b id="hudAmmoMissile">100</b></span>
+      </div>
+      <div class="hud-ammo-row ammo-c">
+        <span class="ammo-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="14" r="6.5"/><circle cx="11" cy="14" r="2.2"/><path d="M15.6 9.4l2.6-2.6M18.2 6.8l2.3-.5M18.2 6.8l.5-2.3"/></svg>
+        </span>
+        <span class="ammo-meta"><small>heavy</small><b id="hudAmmoHeavy">10</b></span>
+      </div>
+      <div class="hud-ammo-row ammo-d">
+        <span class="ammo-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20L19 4" fill="none"/><path d="M18.5 3.5l3 .5-.5 3z"/><path d="M3.5 18.5l3 .5-.5 3z"/><circle cx="12" cy="12" r="2.2"/></svg>
+        </span>
+        <span class="ammo-meta"><small>miner</small><b id="hudAmmoMiner">25</b></span>
+      </div>
+    </section>
+
+    <!-- Bottom-left radar: a small 3D scene drawn by radarDisplay.js. -->
+    <section class="hud-panel hud-map" id="radarPanel" aria-label="Radar"></section>
+
+    <section class="hud-cross" id="hudCrosshair" aria-hidden="true"></section>
+
+    <!-- Top-centre room counter: room 1 is the room the ship first spawns in. -->
+    <section class="room-counter" id="roomCounter" aria-live="polite" aria-label="Current room">
+      <span class="room-counter-kicker">room</span>
+      <b class="room-counter-value" id="roomCounterValue">1</b>
+    </section>
+
+    <!-- Floating prompt shown while the ship hovers near a glowing wall entrance. -->
+    <section class="room-gate" id="roomGate" role="dialog" aria-label="Teleport to next room" hidden>
+      <p class="room-gate-kicker">entrance ahead</p>
+      <p class="room-gate-text" id="roomGateText">Teleport to room 2?</p>
+      <div class="room-gate-actions">
+        <button class="action-btn lock" id="roomGateYes" type="button">Yes, teleport</button>
+        <button class="action-btn continue" id="roomGateNo" type="button">No, stay</button>
+      </div>
+    </section>
+
+    <button class="hud-cargo" id="hudCargoBtn" type="button" aria-pressed="false" title="Cargo bay / hold">Cargo</button>
+
+    <section class="cargo-menu" id="cargoMenu" aria-label="Cargo bay / hold" hidden>
+      <p class="cargo-kicker">cargo bay / hold</p>
+      <dl class="cargo-stats">
+        <div><dt>capacity</dt><dd id="cargoCapacity">—</dd></div>
+        <div><dt>loot</dt><dd id="cargoLoot">—</dd></div>
+      </dl>
+      <ul class="cargo-ammo" id="cargoAmmoList"></ul>
+    </section>
+
+    <button class="hud-esc" type="button" title="Pause menu">Esc</button>
+
+    <!-- Floating debris info cards, placed over debris inside radar range. -->
+    <div class="debris-cards" id="debrisCards" aria-live="polite"></div>
+  </div>
+
+  <!-- Floating pause menu, opened by Esc or the Esc button in the level. -->
+  <div class="pause-menu" id="pauseMenu" role="dialog" aria-modal="true" aria-label="Mission menu" hidden>
+    <section class="pause-card">
+      <p class="pause-kicker">mission paused</p>
+      <button class="action-btn lock" id="pauseReturnBtn" type="button">Return to mission</button>
+      <button class="action-btn abort" id="pauseAbortBtn" type="button">Abort mission</button>
+    </section>
+  </div>
+
+  <p class="hint" id="hint">drag to orbit · scroll to zoom · click an entry point</p>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
