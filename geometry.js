@@ -24,10 +24,10 @@ export const HEART_RADIUS = 0.1; // km — 100 m around the mother centre
 
 export const HEART_INDEX = 0;
 
-export const GRANDCHILD_MAX = 22;
-const GRANDCHILD_MIN = 8;
+export const GRANDCHILD_MAX = 11;
+const GRANDCHILD_MIN = 4;
 const BUD_FLOOR = 0.35; // km — smaller buds are not worth drawing
-const BUD_FRACTION = 0.62; // a bud never dwarfs its own parent
+const BUD_FRACTION = 0.72; // a bud never dwarfs its own parent
 
 const length = (p) => Math.hypot(p.x, p.y, p.z);
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);

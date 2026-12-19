@@ -47,7 +47,7 @@ import {
 } from './caveInteriorBuilder.js';
 import { ShipController } from './shipController.js';
 import { Drone, Mine, Soldier, loadEnemyTemplates } from './enemies.js';
-import { buildDebrisPiecePool } from './ship.js';
+import { buildDebrisPiecePool, loadShieldTemplate } from './ship.js';
 
 /**
  * In-game camera lens: 24 mm focal length on a full-frame 36 mm wide sensor.
@@ -73,7 +73,7 @@ const CAMERA_DISTANCE_HULL_RADII = 6;
 const CAMERA_UP_OFFSET = 0.5;
 const CAMERA_SIDE_OFFSET = 0.18;
 /* Sideways shift of camera and target, in hull radii; moves the ship left. */
-const CAMERA_SIDE_SHIFT = 0.56;
+const CAMERA_SIDE_SHIFT = 0.85;
 /* Zoom limits sit 20% either side of the camera-to-ship distance. */
 const CAMERA_ZOOM_FRACTION = 0.2;
 /* Gap the camera keeps off the rock when it is pulled in by a wall. */
@@ -143,6 +143,32 @@ const FLOCK_WANDER_DRONES = 2;
 /* Enemies and radar. */
 const RADAR_PERIOD = 5;
 const RADAR_RANGE_SHIP_LENGTHS = 1.5;
+
+/* Weapons. Ammo sits in the cargo hold and feeds the HUD. */
+const WEAPON_ORDER = ['pulse', 'missile', 'heavy', 'miner'];
+const WEAPON_AMMO_INITIAL = { pulse: 500, missile: 100, heavy: 10, miner: 25 };
+/* Emissive glow colour per weapon. */
+const WEAPON_BULLET_COLORS = {
+  pulse: 0x4da6ff,
+  missile: 0xff9a2e,
+  heavy: 0xff3b30,
+  miner: 0x39ff8f,
+};
+/* Fire cadence while firing is held: seconds per round for each weapon. */
+const WEAPON_FIRE_INTERVALS = { pulse: 2.4, missile: 3, heavy: 30, miner: 0.5 };
+const BULLET_LIFE = 0.6;            // s a shot beam stays visible
+const FIRE_INTERVAL_FALLBACK = 0.5; // s between rounds for an unknown weapon
+const MINER_DAMAGE = 10;            // debris health removed per miner ray
+const MINER_RAY_LIFE = 0.35;        // s the green mining beam stays visible
+
+/* Shield: 100% health, 10% lost per mine explosion, refills after 10 s calm. */
+const SHIELD_HEALTH_MAX = 100;
+const SHIELD_DAMAGE_PER_MINE = 10;
+const SHIELD_RADIUS_HULL_FACTOR = 1.25;
+const SHIELD_REFILL_DELAY_SECONDS = 10;
+const SHIELD_REFILL_RATE = 25;      // % per second once the calm delay is over
+const SHIELD_FLASH_SECONDS = 0.6;
+const SHIELD_ENTRY_FLASH_SECONDS = 1.6;
 const RADAR_OPACITY = 0.42;
 const RADAR_COLOR = 0x39ff8f;
 /* Enemy drift skips rock raycasts far inside the cave's free sphere. Near the
@@ -160,10 +186,19 @@ const PATH_RED = new THREE.Color(0xff3b30);
 const GRAND_LINK_COLOR = new THREE.Color(0xb070ff);
 /* World-space size of a link column (meters). */
 const LINK_BEAM_RADIUS = 30;
-const LINK_BEAM_MAX_HEIGHT = 100;
+const LINK_BEAM_MAX_HEIGHT = 200;
+/* Small glowing sphere on the inner tip of each link column. */
+const LINK_TIP_RADIUS = 9;
 const LINK_WALL_OFFSET = 0.35;
+/* Room gate: hovering near a glowing wall cylinder asks to teleport through
+   it. Range is the cylinder radius plus this many hull radii. */
+const ROOM_GATE_ENTER_HULL_RADII = 1.6;
+const ROOM_GATE_LEAVE_HULL_RADII = 3.4;
+/* Seconds the ship stays hidden after a teleport lands. */
+const ROOM_TELEPORT_HIDE_SECONDS = 0.45;
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const linkBeamGeometry = new THREE.CylinderGeometry(1, 1, 1, 20, 1, true);
+const linkTipGeometry = new THREE.SphereGeometry(1, 16, 12);
 
 const clamp01 = (n) => Math.min(1, Math.max(0, n));
 const routeColor = (t) => PATH_BLUE.clone().lerp(PATH_RED, clamp01(t));
@@ -227,6 +262,9 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   controls.enablePan = false;
   controls.rotateSpeed = 0.7;
   controls.zoomSpeed = 0.8;
+  /* 20° breathing room off both poles stops camera spin at the poles. */
+  controls.minPolarAngle = THREE.MathUtils.degToRad(20);
+  controls.maxPolarAngle = THREE.MathUtils.degToRad(160);
 
   /* Dim, cool light: enough to read the rock, never enough to feel bright. */
   scene.add(new THREE.HemisphereLight(0x5d7896, 0x04060a, 0.42));
@@ -269,6 +307,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   radarSphere.visible = false;
   scene.add(radarSphere);
   const _radarOffset = new THREE.Vector3();
+  const _aimDir = new THREE.Vector3();
+  const _aimTo = new THREE.Vector3();
 
   const radar = {
     active: false,
@@ -316,14 +356,20 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     debris: [],
     /* Chamber links between the route's caverns, and the live markers. */
     links: [],
-    linkMarkers: { group: null, materials: [], chamberIndex: -1, time: 0 },
+    linkMarkers: { group: null, materials: [], glows: [], entrances: [], chamberIndex: -1, time: 0 },
     shipLength: 0,
     shipHalf: new THREE.Vector3(1, 1, 1),
     shipCargoCapacity: null,
-    cargo: { capacity: 0, ammo: 0, loot: 0 },
+    cargo: { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0 },
     turrets: [],
+    shieldMaterials: [],
+    weaponIndex: 0,
+    aimTarget: null,
     shield: null,
+    shieldRadius: 0,
     shieldHealth: 100,
+    shieldCombatTimer: 0,
+    shieldFlashMax: SHIELD_ENTRY_FLASH_SECONDS,
     bullets: [],
     explosions: [],
     firing: false,
@@ -346,6 +392,34 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   let pilot = null;
   /* World centre of the spawn cavern, cached when enemies spawn. */
   let enemyCoreCenter = null;
+  /* Normalised shield model, loaded with each level. */
+  let shieldTemplate = null;
+
+  /* Room gate: the floating teleport prompt at the glowing wall entrances. */
+  const gateUi = typeof document !== 'undefined'
+    ? {
+        panel: document.getElementById('roomGate'),
+        text: document.getElementById('roomGateText'),
+        yes: document.getElementById('roomGateYes'),
+        no: document.getElementById('roomGateNo'),
+        counter: document.getElementById('roomCounterValue'),
+      }
+    : null;
+  const roomGate = {
+    open: false,
+    caveIndex: -1,
+    dismissed: -1,
+    suppressed: false,
+    hideTimer: 0,
+  };
+  gateUi?.yes?.addEventListener('click', (event) => {
+    event.preventDefault();
+    confirmRoomGate();
+  });
+  gateUi?.no?.addEventListener('click', (event) => {
+    event.preventDefault();
+    declineRoomGate();
+  });
 
   /* ---------------------------------------------------------------- *
    *  Loading the record
@@ -403,6 +477,14 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.links = [];
     level.linkMarkers.chamberIndex = -1;
     level.linkMarkers.time = 0;
+    level.linkMarkers.entrances = [];
+    roomGate.open = false;
+    roomGate.caveIndex = -1;
+    roomGate.dismissed = -1;
+    roomGate.suppressed = false;
+    roomGate.hideTimer = 0;
+    if (gateUi?.panel) gateUi.panel.hidden = true;
+    if (gateUi?.counter) gateUi.counter.textContent = '1';
     enemyCoreCenter = null;
     radar.active = false;
     radar.elapsed = 0;
@@ -419,17 +501,28 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.shipLength = 0;
     level.shipHalf.set(1, 1, 1);
     /* Clear bullets, explosions, shield and turrets from the previous build. */
-    for (const b of level.bullets) b.line?.removeFromParent?.();
+    for (const b of level.bullets) {
+      b.beam?.removeFromParent?.();
+      b.beam?.geometry?.dispose?.();
+      b.beam?.material?.dispose?.();
+    }
     level.bullets = [];
     for (const e of level.explosions) e.group?.removeFromParent?.();
     level.explosions = [];
     level.shield?.removeFromParent?.();
     level.shield = null;
+    for (const mat of level.shieldMaterials) mat?.dispose?.();
+    level.shieldMaterials = [];
+    shieldTemplate = null;
+    level.shieldRadius = 0;
+    level.shieldCombatTimer = 0;
     level.turrets = [];
+    level.weaponIndex = 0;
+    level.aimTarget = null;
     level.firing = false;
     level.fireCooldown = 0;
     level.shieldFlash = 0;
-    level.cargo = { capacity: 0, ammo: 0, loot: 0 };
+    level.cargo = { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0 };
     level.core?.removeFromParent();
     level.core?.traverse((node) => {
       node.geometry?.dispose?.();
@@ -504,6 +597,13 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.childCenters = Array.isArray(selection.childCenters)
       ? selection.childCenters.map((c) => ({ x: c.x, y: c.y, z: c.z, r: c.r }))
       : [];
+    /* Shield model (cached after the first load). */
+    try {
+      shieldTemplate = await loadShieldTemplate();
+    } catch (err) {
+      console.warn('[level builder] shield model failed to load', err);
+    }
+
     level.grandchildCenters = Array.isArray(selection.grandchildCenters)
       ? selection.grandchildCenters.map((c) => ({
           x: c.x,
@@ -1160,6 +1260,9 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     }
     for (const mat of state.materials) mat.dispose();
     state.materials = [];
+    for (const mat of state.glows) mat.dispose();
+    state.glows = [];
+    state.entrances = [];
   }
 
   /** Links of the route: child -> child along the route, grandchild -> parent. */
@@ -1229,8 +1332,10 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     const chamber = currentChamberIndex();
     const state = level.linkMarkers;
     if (!force && chamber === state.chamberIndex) return;
+    if (chamber !== state.chamberIndex) closeRoomGate();
     clearLinkMarkers();
     state.chamberIndex = chamber;
+    syncRoomCounter(chamber);
     const here = level.caveChildren[chamber];
     if (!here || !(here.r > 0)) return;
 
@@ -1284,6 +1389,30 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       mesh.renderOrder = 4;
       group.add(mesh);
       state.materials.push(mat);
+      /* Small glowing sphere at the inner tip of the column. */
+      const glowMat = new THREE.MeshBasicMaterial({
+        color: link.color.clone().multiplyScalar(1.4),
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+        fog: false,
+      });
+      const glow = new THREE.Mesh(linkTipGeometry, glowMat);
+      glow.name = 'chamber-link-tip';
+      glow.position.copy(base).addScaledVector(_beamAxis, height);
+      glow.scale.setScalar(LINK_TIP_RADIUS);
+      glow.renderOrder = 4;
+      group.add(glow);
+      state.glows.push(glowMat);
+      /* Remember this glowing cylinder as an entrance to the room beyond it. */
+      state.entrances.push({
+        caveIndex: otherIndex,
+        base: base.clone(),
+        axis: _beamAxis.clone(),
+        height,
+      });
     }
   }
 
@@ -1294,6 +1423,217 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     state.time += dt;
     const pulse = 0.82 + 0.18 * Math.sin(state.time * 3.2);
     for (const mat of state.materials) mat.uniforms.uPulse.value = pulse;
+    const glowOpacity = 0.55 + 0.45 * pulse;
+    for (const mat of state.glows) mat.opacity = glowOpacity;
+  }
+
+  /* ---------------------------------------------------------------- *
+   *  Room gate: prompt to teleport through a glowing wall entrance
+   * ---------------------------------------------------------------- */
+
+  /** Room number shown in the HUD; the room the ship spawned in is room 1. */
+  function roomNumberFor(caveIndex) {
+    const count = level.caveChildren.length;
+    if (!(count > 0) || !(caveIndex >= 0)) return 1;
+    const spawnIndex = level.spawn && level.spawn.caveIndex >= 0 ? level.spawn.caveIndex : 0;
+    return ((caveIndex - spawnIndex + count) % count) + 1;
+  }
+
+  function syncRoomCounter(chamber) {
+    if (!gateUi?.counter) return;
+    const index = chamber ?? level.linkMarkers.chamberIndex;
+    gateUi.counter.textContent = String(roomNumberFor(index));
+  }
+
+  function closeRoomGate() {
+    roomGate.open = false;
+    roomGate.caveIndex = -1;
+    if (gateUi?.panel) gateUi.panel.hidden = true;
+  }
+
+  function openRoomGate(caveIndex) {
+    roomGate.open = true;
+    roomGate.caveIndex = caveIndex;
+    if (gateUi?.text) {
+      gateUi.text.textContent = `Teleport to room ${roomNumberFor(caveIndex)}?`;
+    }
+    if (gateUi?.panel) gateUi.panel.hidden = false;
+  }
+
+  /** Distance from the ship to the glowing cylinder of one entrance. */
+  const _gateProbe = new THREE.Vector3();
+  const _gateClosest = new THREE.Vector3();
+  function entranceDistance(position, entrance) {
+    _gateProbe.copy(position).sub(entrance.base);
+    const t = THREE.MathUtils.clamp(_gateProbe.dot(entrance.axis), 0, entrance.height);
+    _gateClosest.copy(entrance.base).addScaledVector(entrance.axis, t);
+    return _gateClosest.distanceTo(position);
+  }
+
+  /** "No": stay in this room until the ship leaves this entrance. */
+  function declineRoomGate() {
+    if (roomGate.caveIndex >= 0) roomGate.dismissed = roomGate.caveIndex;
+    closeRoomGate();
+  }
+
+  /** "Yes": hide the ship and spawn it inside the picked room. */
+  function confirmRoomGate() {
+    const destIndex = roomGate.caveIndex;
+    if (destIndex < 0) return;
+    closeRoomGate();
+    teleportShipToCave(destIndex);
+  }
+
+  /**
+   * Show the prompt while the ship hovers near an entrance cylinder, and close
+   * it when the ship flies away. A dismissed entrance stays quiet until the
+   * ship has left its range.
+   */
+  function updateRoomGate() {
+    const ship = level.shipHitbox?.position;
+    if (!ship) return;
+    const entrances = level.linkMarkers.entrances;
+    if (roomGate.hideTimer > 0) {
+      closeRoomGate();
+      return;
+    }
+    if (!entrances.length) {
+      closeRoomGate();
+      return;
+    }
+
+    const hull = Math.max(0.5, level.hullRadius);
+    const enterRange = LINK_BEAM_RADIUS + hull * ROOM_GATE_ENTER_HULL_RADII;
+    const leaveRange = LINK_BEAM_RADIUS + hull * ROOM_GATE_LEAVE_HULL_RADII;
+
+    let near = null;
+    let nearDist = Infinity;
+    for (const entrance of entrances) {
+      const d = entranceDistance(ship, entrance);
+      if (d <= enterRange && d < nearDist) {
+        nearDist = d;
+        near = entrance;
+      }
+    }
+
+    const active = entrances.find((e) => e.caveIndex === roomGate.caveIndex) ?? null;
+    if (active && entranceDistance(ship, active) > leaveRange) {
+      /* Flew away: close the prompt and stay in this room. */
+      if (roomGate.dismissed === active.caveIndex) roomGate.dismissed = -1;
+      closeRoomGate();
+      return;
+    }
+
+    if (roomGate.suppressed) {
+      /* After a teleport, wait until the ship leaves every entrance. */
+      let insideAny = false;
+      for (const entrance of entrances) {
+        if (entranceDistance(ship, entrance) <= leaveRange) {
+          insideAny = true;
+          break;
+        }
+      }
+      if (!insideAny) roomGate.suppressed = false;
+      closeRoomGate();
+      return;
+    }
+
+    if (roomGate.open) return;
+
+    if (roomGate.dismissed >= 0) {
+      const dismissed = entrances.find((e) => e.caveIndex === roomGate.dismissed) ?? null;
+      if (!dismissed || entranceDistance(ship, dismissed) > leaveRange) {
+        roomGate.dismissed = -1;
+      } else if (near && near.caveIndex === roomGate.dismissed) {
+        return;
+      }
+    }
+
+    if (near && near.caveIndex !== roomGate.dismissed) openRoomGate(near.caveIndex);
+  }
+
+  /**
+   * Move the ship to the picked room: it disappears, lands beside that room's
+   * entrance and is shown again after a short hide. The camera is rebuilt
+   * behind the hull, nose toward the room centre.
+   */
+  function teleportShipToCave(caveIndex) {
+    const hitbox = level.shipHitbox;
+    const destCave = level.caves[caveIndex];
+    const destChild = level.caveChildren[caveIndex];
+    if (!hitbox || !destCave || !destChild) return;
+
+    levelRoot.updateMatrixWorld(true);
+    const fromChild = level.caveChildren[level.linkMarkers.chamberIndex];
+    const destCenter = levelRoot.localToWorld(
+      new THREE.Vector3(destChild.x, destChild.y, destChild.z),
+    );
+
+    /* Land beside the entrance that links the two rooms. */
+    const inward = destCenter.clone();
+    if (fromChild) {
+      const fromCenter = levelRoot.localToWorld(
+        new THREE.Vector3(fromChild.x, fromChild.y, fromChild.z),
+      );
+      inward.copy(fromCenter).sub(destCenter);
+    } else {
+      inward.negate();
+    }
+    if (inward.lengthSq() < 1e-9) inward.set(0, 0, 1);
+    inward.normalize();
+
+    const info = destCave.userData.cave ?? {};
+    const band = {
+      center: destCave.position.clone(),
+      R: info.R ?? destChild.r,
+      clearRadius: info.clearRadius ?? (info.R ?? destChild.r) * 0.6,
+    };
+    const radial = wallSpawnRadial(band, inward, level.shipClearance * 1.001);
+    const baked = band.center.clone().addScaledVector(inward, radial);
+    const pos = levelRoot.localToWorld(baked.clone());
+
+    /* The ship disappears ... */
+    hitbox.visible = false;
+    hitbox.position.copy(pos);
+    if (pilot) {
+      pilot.state.velocity.set(0, 0, 0);
+      pilot.state.boostVelocity.set(0, 0, 0);
+      pilot.state.boostActive = 0;
+      pilot.keys.clear();
+      pilot._boostHeld = false;
+    }
+
+    const nose = destCenter.clone().sub(pos).normalize();
+    hitbox.quaternion.setFromUnitVectors(level.shipForward, nose);
+
+    /* Rebuild the camera framing behind the hull in the new room. */
+    const hullRadius = level.hullRadius;
+    const fit = hullRadius * CAMERA_DISTANCE_HULL_RADII;
+    const up = new THREE.Vector3(0, 1, 0);
+    const side = new THREE.Vector3().crossVectors(nose, up);
+    if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+    const startDir = new THREE.Vector3()
+      .addScaledVector(nose, -1)
+      .addScaledVector(side, CAMERA_SIDE_OFFSET)
+      .addScaledVector(up, CAMERA_UP_OFFSET)
+      .normalize();
+    const lateral = hullRadius * CAMERA_SIDE_SHIFT;
+    const viewRight = new THREE.Vector3().crossVectors(startDir.clone().negate(), up);
+    if (viewRight.lengthSq() < 1e-6) viewRight.set(1, 0, 0);
+    viewRight.normalize();
+    camera.position.copy(pos).addScaledVector(startDir, fit).addScaledVector(viewRight, lateral);
+    controls.target.copy(pos).addScaledVector(viewRight, lateral);
+    controls.update();
+    clampCameraToWalls();
+    if (pilot) pilot.previousPos.copy(pos);
+
+    /* ... and is spawned in the picked room after a short hide. */
+    roomGate.hideTimer = ROOM_TELEPORT_HIDE_SECONDS;
+    roomGate.suppressed = true;
+    roomGate.dismissed = -1;
+    closeRoomGate();
+    refreshLinkMarkers(true);
+    syncRoomCounter(caveIndex);
   }
 
   /* ---------------------------------------------------------------- *
@@ -1526,7 +1866,9 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       random: Math.random,
       requestReturn: (enemy) => requestDroneReturn(enemy),
       onEnemyDestroyed: (enemy) => destroyEnemy(enemy),
-      onHitPlayer: () => damageShield(10),
+      onHitPlayer: () => damageShield(SHIELD_DAMAGE_PER_MINE),
+      shieldRadius: level.shieldRadius,
+      shieldActive: level.shieldHealth > 0,
       canOccupy: (pos, radius) => {
         if (coreCenter && level.coreRadius > 0
           && pos.distanceTo(coreCenter) < level.coreRadius + radius) return false;
@@ -1798,6 +2140,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     hitbox.removeFromParent();
     scene.add(hitbox);
     hitbox.position.copy(spawn.position);
+    hitbox.visible = true;
     hitbox.scale.setScalar(1);
 
     if (level.shipMesh && level.shipMesh.parent !== hitbox) {
@@ -1814,30 +2157,51 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       });
     }
 
-    /* Cargo: capacity by ship class, 100 tonnes of ammo on spawn. */
+    /* Cargo: capacity by ship class, starting ammo for every weapon. */
     level.cargo = {
       capacity: Number.isFinite(level.shipCargoCapacity) ? level.shipCargoCapacity : 100,
-      ammo: 100,
+      ammo: { ...WEAPON_AMMO_INITIAL },
       loot: 0,
     };
 
-    /* Shield icosahedron around the hull. Invisible after a blue flash. */
-    level.shieldHealth = 100;
-    const shieldGeometry = new THREE.IcosahedronGeometry(Math.max(2, hullRadius * 1.25), 1);
-    const shieldMaterial = new THREE.MeshBasicMaterial({
+    /* Shield model around the hull (3dmodels/shield.glb). Invisible after a
+       blue flash. The model is normalised to radius 1, so the group scale is
+       the shield radius. */
+    level.shieldHealth = SHIELD_HEALTH_MAX;
+    level.shieldCombatTimer = SHIELD_REFILL_DELAY_SECONDS;
+    level.shieldRadius = Math.max(2, hullRadius * SHIELD_RADIUS_HULL_FACTOR);
+    const shieldMaterial = new THREE.MeshStandardMaterial({
       color: 0x3fa9ff,
+      emissive: 0x2f9bff,
+      emissiveIntensity: 2,
       transparent: true,
       opacity: 0,
-      blending: THREE.AdditiveBlending,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       toneMapped: false,
+      fog: false,
     });
-    level.shield = new THREE.Mesh(shieldGeometry, shieldMaterial);
-    level.shield.name = 'ship-shield';
-    level.shield.position.set(0, 0, 0);
+    /* Drop any flight-screen shield still on the hull. */
+    hitbox.getObjectByName('ship-shield')?.removeFromParent();
+    const shieldGroup = new THREE.Group();
+    shieldGroup.name = 'ship-shield';
+    if (shieldTemplate) {
+      const model = shieldTemplate.clone(true);
+      model.traverse((o) => { if (o.isMesh) o.material = shieldMaterial; });
+      shieldGroup.add(model);
+    } else {
+      const fallback = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), shieldMaterial);
+      shieldGroup.add(fallback);
+    }
+    shieldGroup.position.set(0, 0, 0);
+    shieldGroup.scale.setScalar(level.shieldRadius);
+    level.shield = shieldGroup;
+    level.shieldMaterials = [shieldMaterial];
     hitbox.add(level.shield);
-    level.shieldFlash = 1.6;
+    level.shieldFlash = SHIELD_ENTRY_FLASH_SECONDS;
+    level.shieldFlashMax = SHIELD_ENTRY_FLASH_SECONDS;
+    syncShieldHud();
 
     /* The nose (+X) points down at the child's centre. */
     const nose = spawn.child
@@ -2060,16 +2424,23 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
    * ---------------------------------------------------------------- */
 
   /** Spawn an expanding, fading ring of shrinking cubes. */
-  function spawnExplosion(position) {
+  function spawnExplosion(position, {
+    color = 0xffaa44,
+    count = 18,
+    sizeMin = 0.4,
+    sizeMax = 1.6,
+    speedMin = 10,
+    speedMax = 26,
+  } = {}) {
     const group = new THREE.Group();
     group.name = 'explosion';
     const cubes = [];
-    for (let i = 0; i < 18; i++) {
-      const size = 0.4 + Math.random() * 1.2;
+    for (let i = 0; i < count; i++) {
+      const size = sizeMin + Math.random() * (sizeMax - sizeMin);
       const mesh = new THREE.Mesh(
         new THREE.BoxGeometry(size, size, size),
         new THREE.MeshBasicMaterial({
-          color: 0xffaa44,
+          color,
           transparent: true,
           opacity: 1,
           blending: THREE.AdditiveBlending,
@@ -2086,10 +2457,23 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0);
       dir.normalize();
       group.add(mesh);
-      cubes.push({ mesh, dir, speed: 10 + Math.random() * 16, scale: 1 });
+      cubes.push({ mesh, dir, speed: speedMin + Math.random() * (speedMax - speedMin), scale: 1 });
     }
     scene.add(group);
     level.explosions.push({ group, cubes, age: 0, life: 1.1 });
+  }
+
+  /** Debris destroyed by the miner: a burst of tiny green cubes. */
+  function spawnDebrisExplosion(position, reach) {
+    const r = Math.max(0.2, reach || 1);
+    spawnExplosion(position, {
+      color: 0x39ff8f,
+      count: 28,
+      sizeMin: r * 0.06,
+      sizeMax: r * 0.16,
+      speedMin: r * 1.2,
+      speedMax: r * 3.2,
+    });
   }
 
   function updateExplosions(dt) {
@@ -2114,12 +2498,23 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     }
   }
 
-  function damageShield(amount) {
-    level.shieldHealth = Math.max(0, level.shieldHealth - amount);
+  /** Write the shield's health into the HUD shield value and bar. */
+  function syncShieldHud() {
+    const health = Math.max(0, Math.min(SHIELD_HEALTH_MAX, level.shieldHealth));
     const value = document.getElementById('hudShieldValue');
-    if (value) value.textContent = `${Math.round(level.shieldHealth)}%`;
+    if (value) value.textContent = `${Math.round(health)}%`;
     const bar = document.getElementById('hudShieldBar');
-    if (bar) bar.style.width = `${level.shieldHealth}%`;
+    if (bar) bar.style.width = `${health}%`;
+  }
+
+  /** Shield takes damage: lowers health, flashes the shield model, resets calm timer. */
+  function damageShield(amount) {
+    if (level.shieldHealth <= 0) return;
+    level.shieldHealth = Math.max(0, level.shieldHealth - amount);
+    level.shieldCombatTimer = 0;
+    level.shieldFlash = SHIELD_FLASH_SECONDS;
+    level.shieldFlashMax = SHIELD_FLASH_SECONDS;
+    syncShieldHud();
   }
 
   function destroyEnemy(enemy) {
@@ -2134,30 +2529,180 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return closest.distanceTo(point);
   }
 
+  /** Current weapon key, and wheel-driven weapon cycling. */
+  function getWeaponIndex() {
+    return level.weaponIndex;
+  }
+
+  function getWeapon() {
+    return WEAPON_ORDER[level.weaponIndex] ?? WEAPON_ORDER[0];
+  }
+
+  function cycleWeapon(direction) {
+    const n = WEAPON_ORDER.length;
+    const step = direction >= 0 ? 1 : -1;
+    level.weaponIndex = ((level.weaponIndex + step) % n + n) % n;
+    return getWeapon();
+  }
+
+  /**
+   * What sits under the centre of the screen (the crosshair): the nearest
+   * enemy or debris piece whose sphere the view ray enters, within radar range.
+   */
+  function computeAimTarget() {
+    level.aimTarget = null;
+    if (!level.shipHitbox) return null;
+    camera.getWorldDirection(_aimDir);
+    const origin = camera.position;
+    const maxRange = radar.maxRadius > 0 ? radar.maxRadius : 300;
+    let best = null;
+    let bestT = Infinity;
+
+    for (const enemy of level.enemies) {
+      if (enemy.dead) continue;
+      _aimTo.copy(enemy.group.position).sub(origin);
+      const t = _aimTo.dot(_aimDir);
+      if (t <= 0 || t > maxRange + enemy.bodyRadius) continue;
+      const perp = _aimTo.addScaledVector(_aimDir, -t).length();
+      if (perp > enemy.bodyRadius) continue;
+      if (t < bestT) {
+        bestT = t;
+        best = { kind: 'enemy', id: enemy.id };
+      }
+    }
+
+    for (const debris of level.debris) {
+      _aimTo.copy(debris.group.position).sub(origin);
+      const t = _aimTo.dot(_aimDir);
+      if (t <= 0 || t > maxRange + debris.reach) continue;
+      const perp = _aimTo.addScaledVector(_aimDir, -t).length();
+      if (perp > Math.max(debris.reach * 0.9, 1)) continue;
+      if (t < bestT) {
+        bestT = t;
+        best = { kind: 'debris', id: debris.id };
+      }
+    }
+
+    level.aimTarget = best;
+    return best;
+  }
+
+  /** Lower one debris piece's health; explode it in green cubes at zero. */
+  function damageDebris(debris, amount) {
+    debris.health = Math.max(0, debris.health - amount);
+    if (debris.card) {
+      const healthEl = debris.card.querySelector('.debris-card-health');
+      if (healthEl) healthEl.textContent = `health ${debris.health}%`;
+    }
+    if (debris.health > 0) return;
+    spawnDebrisExplosion(debris.group.position.clone(), debris.reach);
+    debris.card?.remove();
+    debris.card = null;
+    debris.group.removeFromParent();
+    const index = level.debris.indexOf(debris);
+    if (index >= 0) level.debris.splice(index, 1);
+    for (const mat of debris.materials) mat.dispose?.();
+  }
+
+  /** The miner: a green ray that only works on debris under the crosshair. */
+  function fireMiner() {
+    const ammo = level.cargo.ammo;
+    if ((ammo.miner ?? 0) <= 0) return;
+    const target = level.aimTarget;
+    if (!target || target.kind !== 'debris') return;
+    const debris = level.debris.find((d) => d.id === target.id);
+    if (!debris || debris.health <= 0) return;
+    const start = turretMuzzle();
+    if (!start) return;
+    ammo.miner -= 1;
+    const end = debris.group.position.clone();
+    const radius = Math.max(0.18, level.hullRadius * 0.018);
+    const beam = spawnBeam(start, end, WEAPON_BULLET_COLORS.miner, radius);
+    level.bullets.push({ beam, start, end, age: 0, life: MINER_RAY_LIFE, hit: true, weapon: 'miner' });
+    damageDebris(debris, MINER_DAMAGE);
+  }
+
+  /** Muzzle point of one random turret (the hull centre if there are none). */
+  function turretMuzzle() {
+    if (level.turrets.length) {
+      const turret = level.turrets[Math.floor(Math.random() * level.turrets.length)];
+      return turret.getWorldPosition(new THREE.Vector3());
+    }
+    return level.shipHitbox ? level.shipHitbox.getWorldPosition(new THREE.Vector3()) : null;
+  }
+
+  /** A glowing narrow beam from `start` to `end` in the given colour. */
+  function spawnBeam(start, end, color, radius) {
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const length = Math.max(0.001, dir.length());
+    const geometry = new THREE.CylinderGeometry(radius, radius, 1, 8, 1, true);
+    const material = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false,
+    });
+    const beam = new THREE.Mesh(geometry, material);
+    beam.position.copy(start).addScaledVector(dir, 0.5);
+    beam.quaternion.setFromUnitVectors(Y_AXIS, dir.normalize());
+    beam.scale.set(1, length, 1);
+    beam.frustumCulled = false;
+    beam.renderOrder = 5;
+    scene.add(beam);
+    return beam;
+  }
+
+  /** Fire interval (seconds per round) for the selected weapon. */
+  function fireIntervalFor(weapon) {
+    return WEAPON_FIRE_INTERVALS[weapon] ?? FIRE_INTERVAL_FALLBACK;
+  }
+
   function fireTurrets() {
-    if (!level.turrets.length || level.cargo.ammo <= 0) return;
-    level.cargo.ammo = Math.max(0, level.cargo.ammo - 1);
+    const weapon = getWeapon();
+    if (weapon === 'miner') {
+      fireMiner();
+      return;
+    }
+    const ammo = level.cargo.ammo;
+    if (!level.turrets.length || (ammo[weapon] ?? 0) <= 0) return;
+    ammo[weapon] -= 1;
+    const color = WEAPON_BULLET_COLORS[weapon] ?? WEAPON_BULLET_COLORS.pulse;
     const dir = new THREE.Vector3();
     camera.getWorldDirection(dir);
-    const target = camera.position.clone().addScaledVector(dir, 150);
-    for (const turret of level.turrets) {
-      const start = new THREE.Vector3();
-      turret.getWorldPosition(start);
-      const geometry = new THREE.BufferGeometry().setFromPoints([start.clone(), target.clone()]);
-      const material = new THREE.LineBasicMaterial({
-        color: 0x66ccff,
-        transparent: true,
-        opacity: 1,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      const line = new THREE.Line(geometry, material);
-      line.frustumCulled = false;
-      line.renderOrder = 5;
-      scene.add(line);
-      level.bullets.push({ line, start: start.clone(), end: target.clone(), age: 0, life: 0.45, hit: false });
+    /* Bullets reach the radar's maximum range. */
+    const reach = radar.maxRadius > 0 ? radar.maxRadius : 150;
+
+    /* Converge on the aimed target, or on a point along the view ray. */
+    let target = null;
+    const aim = level.aimTarget;
+    if (aim?.kind === 'enemy') {
+      target = level.enemies.find((e) => e.id === aim.id)?.group.position?.clone() ?? null;
+    } else if (aim?.kind === 'debris') {
+      target = level.debris.find((d) => d.id === aim.id)?.group.position?.clone() ?? null;
     }
+    if (!target) target = camera.position.clone().addScaledVector(dir, reach);
+
+    /* One random turret fires a beam at the target. */
+    const start = turretMuzzle();
+    if (!start) return;
+    const toTarget = new THREE.Vector3().subVectors(target, start);
+    if (toTarget.lengthSq() < 1e-6) return;
+    const beamRadius = Math.max(0.25, Math.min(1.2, level.hullRadius * 0.018));
+    const end = target.clone();
+    const beam = spawnBeam(start, end, color, beamRadius);
+    level.bullets.push({
+      beam,
+      start: start.clone(),
+      end,
+      age: 0,
+      life: BULLET_LIFE,
+      hit: false,
+      weapon,
+    });
   }
 
   function updateBullets(dt) {
@@ -2179,11 +2724,13 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
           }
         }
       }
-      bullet.line.material.opacity = Math.max(0, 1 - t);
+      if (bullet.beam) bullet.beam.material.opacity = Math.max(0, 0.9 * (1 - t));
       if (t >= 1) {
-        bullet.line.removeFromParent();
-        bullet.line.geometry.dispose();
-        bullet.line.material.dispose();
+        if (bullet.beam) {
+          bullet.beam.removeFromParent();
+          bullet.beam.geometry.dispose();
+          bullet.beam.material.dispose();
+        }
         level.bullets.splice(i, 1);
       }
     }
@@ -2193,7 +2740,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.firing = true;
     level.fireCooldown = 0;
     fireTurrets();
-    level.fireCooldown = 0.1;
+    level.fireCooldown = fireIntervalFor(getWeapon());
   }
 
   function stopFiring() {
@@ -2204,13 +2751,29 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   function updateShield(dt) {
     const shield = level.shield;
     if (!shield) return;
+
+    /* Out of combat for 10 s: the shield refills to 100%. */
+    level.shieldCombatTimer = Math.min(SHIELD_REFILL_DELAY_SECONDS, level.shieldCombatTimer + dt);
+    if (
+      level.shieldHealth < SHIELD_HEALTH_MAX
+      && level.shieldCombatTimer >= SHIELD_REFILL_DELAY_SECONDS
+    ) {
+      level.shieldHealth = Math.min(
+        SHIELD_HEALTH_MAX,
+        level.shieldHealth + SHIELD_REFILL_RATE * dt,
+      );
+      syncShieldHud();
+    }
+
     if (level.shieldFlash > 0) {
       level.shieldFlash = Math.max(0, level.shieldFlash - dt);
-      const k = level.shieldFlash / 1.6;
-      shield.material.opacity = k;
-      shield.scale.setScalar(1 + (1 - k) * 0.08);
+      const duration = level.shieldFlashMax || SHIELD_ENTRY_FLASH_SECONDS;
+      const k = level.shieldFlash / duration;
+      for (const mat of level.shieldMaterials) mat.opacity = k * 0.9;
+      shield.scale.setScalar(level.shieldRadius * (1 + (1 - k) * 0.08));
     } else {
-      shield.material.opacity = 0;
+      for (const mat of level.shieldMaterials) mat.opacity = 0;
+      shield.scale.setScalar(level.shieldRadius);
     }
   }
 
@@ -2224,8 +2787,16 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     pilot?.update(dt);
     if (!pilot) controls.update();
 
+    /* What sits under the crosshair, for the crosshair state and the miner. */
+    computeAimTarget();
+
     /* Chamber link beams follow the cavern the ship is in. */
     updateLinkMarkers(dt);
+    if (roomGate.hideTimer > 0) {
+      roomGate.hideTimer = Math.max(0, roomGate.hideTimer - dt);
+      if (roomGate.hideTimer <= 0 && level.shipHitbox) level.shipHitbox.visible = true;
+    }
+    updateRoomGate();
     updateCorePulse(dt);
     updateDebrisOrbits(dt);
     updateShield(dt);
@@ -2235,7 +2806,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       level.fireCooldown -= dt;
       if (level.fireCooldown <= 0) {
         fireTurrets();
-        level.fireCooldown = 0.1;
+        level.fireCooldown = fireIntervalFor(getWeapon());
       }
     }
     updateBullets(dt);
@@ -2308,6 +2879,10 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     getEnemies,
     startFiring,
     stopFiring,
+    cycleWeapon,
+    getWeapon,
+    getWeaponIndex,
+    getAimTarget: () => level.aimTarget,
     getCargo: () => level.cargo,
     getShieldHealth: () => level.shieldHealth,
   };

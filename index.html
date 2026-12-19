@@ -215,7 +215,8 @@
       </div>
     </section>
 
-    <section class="hud-ammo" aria-label="Ammo">
+    <section class="hud-ammo" id="hudAmmo" aria-label="Ammo">
+      <span class="hud-ammo-indicator" id="hudAmmoIndicator" aria-hidden="true"></span>
       <div class="hud-ammo-row ammo-a">
         <span class="ammo-icon">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2L4.5 13.5h6L9 22l9.5-12h-6z"/></svg>
@@ -234,24 +235,44 @@
         </span>
         <span class="ammo-meta"><small>heavy</small><b id="hudAmmoHeavy">10</b></span>
       </div>
+      <div class="hud-ammo-row ammo-d">
+        <span class="ammo-icon">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20L19 4" fill="none"/><path d="M18.5 3.5l3 .5-.5 3z"/><path d="M3.5 18.5l3 .5-.5 3z"/><circle cx="12" cy="12" r="2.2"/></svg>
+        </span>
+        <span class="ammo-meta"><small>miner</small><b id="hudAmmoMiner">25</b></span>
+      </div>
     </section>
 
     <!-- Bottom-left radar: a small 3D scene drawn by radarDisplay.js. -->
     <section class="hud-panel hud-map" id="radarPanel" aria-label="Radar"></section>
 
-    <section class="hud-reticle">
-      <svg viewBox="0 0 220 220">
-        <g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
-          <path d="M38 88A80 80 0 0 1 108 34"/>
-          <path d="M116 34a80 80 0 0 1 62 36"/>
-          <path d="M182 132a80 80 0 0 1-58 50"/>
-          <path d="M40 132a80 80 0 0 1-4-40"/>
-        </g>
-      </svg>
+    <section class="hud-cross" id="hudCrosshair" aria-hidden="true"></section>
+
+    <!-- Top-centre room counter: room 1 is the room the ship first spawns in. -->
+    <section class="room-counter" id="roomCounter" aria-live="polite" aria-label="Current room">
+      <span class="room-counter-kicker">room</span>
+      <b class="room-counter-value" id="roomCounterValue">1</b>
     </section>
 
-    <section class="hud-cross">
-      <svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+    <!-- Floating prompt shown while the ship hovers near a glowing wall entrance. -->
+    <section class="room-gate" id="roomGate" role="dialog" aria-label="Teleport to next room" hidden>
+      <p class="room-gate-kicker">entrance ahead</p>
+      <p class="room-gate-text" id="roomGateText">Teleport to room 2?</p>
+      <div class="room-gate-actions">
+        <button class="action-btn lock" id="roomGateYes" type="button">Yes, teleport</button>
+        <button class="action-btn continue" id="roomGateNo" type="button">No, stay</button>
+      </div>
+    </section>
+
+    <button class="hud-cargo" id="hudCargoBtn" type="button" aria-pressed="false" title="Cargo bay / hold">Cargo</button>
+
+    <section class="cargo-menu" id="cargoMenu" aria-label="Cargo bay / hold" hidden>
+      <p class="cargo-kicker">cargo bay / hold</p>
+      <dl class="cargo-stats">
+        <div><dt>capacity</dt><dd id="cargoCapacity">—</dd></div>
+        <div><dt>loot</dt><dd id="cargoLoot">—</dd></div>
+      </dl>
+      <ul class="cargo-ammo" id="cargoAmmoList"></ul>
     </section>
 
     <button class="hud-esc" type="button" title="Pause menu">Esc</button>

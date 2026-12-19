@@ -13,6 +13,7 @@ import { ShipController } from './shipController.js';
 import { createDungeonShipSelectionScreen } from './dungeonShipSelectionScreen.js';
 import { createLevelBuilderModule } from './levelBuilder.js';
 import { createFlightMinimap } from './flightMinimap.js';
+import { loadShieldTemplate } from './ship.js';
 import { createRadarDisplay } from './radarDisplay.js';
 
 /* ------------------------------------------------------------------ *
@@ -44,6 +45,9 @@ controls.minDistance = 64;
 controls.maxDistance = 420;
 controls.rotateSpeed = 0.75;
 controls.zoomSpeed = 0.8;
+/* 20° breathing room off both poles stops camera spin at the poles. */
+controls.minPolarAngle = THREE.MathUtils.degToRad(20);
+controls.maxPolarAngle = THREE.MathUtils.degToRad(160);
 controls.autoRotate = true;
 controls.autoRotateSpeed = 0.3;
 controls.addEventListener('start', () => { controls.autoRotate = false; });
@@ -86,7 +90,29 @@ const ui = {
   boostRow: document.getElementById('hudBoostRow'),
   boostBar: document.getElementById('hudBoostBar'),
   boostValue: document.getElementById('hudBoostValue'),
+  shieldValue: document.getElementById('hudShieldValue'),
+  shieldBar: document.getElementById('hudShieldBar'),
+  crosshair: document.getElementById('hudCrosshair'),
+  ammoPulse: document.getElementById('hudAmmoPulse'),
+  ammoMissile: document.getElementById('hudAmmoMissile'),
+  ammoHeavy: document.getElementById('hudAmmoHeavy'),
+  ammoMiner: document.getElementById('hudAmmoMiner'),
+  ammoIndicator: document.getElementById('hudAmmoIndicator'),
+  ammoRows: [...document.querySelectorAll('.hud-ammo-row')],
+  cargoBtn: document.getElementById('hudCargoBtn'),
+  cargoMenu: document.getElementById('cargoMenu'),
+  cargoCapacity: document.getElementById('cargoCapacity'),
+  cargoLoot: document.getElementById('cargoLoot'),
+  cargoAmmoList: document.getElementById('cargoAmmoList'),
 };
+
+const WEAPON_LABELS = [
+  ['pulse', 'pulse'],
+  ['missile', 'missile'],
+  ['heavy', 'heavy'],
+  ['miner', 'miner'],
+];
+let lastWeaponIndex = -1;
 
 /** Mirror the pilot's boost bar into the HUD (blue bar under the shield). */
 function updateBoostHud() {
@@ -97,6 +123,61 @@ function updateBoostHud() {
   ui.boostBar.style.width = `${pct}%`;
   ui.boostValue.textContent = s.boostDepleted ? 'recharging' : `${pct}%`;
   ui.boostRow?.classList.toggle('is-depleted', Boolean(s.boostDepleted));
+}
+
+/** Mirror the shield health into the HUD shield value and bar. */
+function updateShieldHud() {
+  const raw = Number(levelBuilder.getShieldHealth?.() ?? 100);
+  const health = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 100));
+  if (ui.shieldValue) ui.shieldValue.textContent = `${Math.round(health)}%`;
+  if (ui.shieldBar) ui.shieldBar.style.width = `${health}%`;
+}
+
+/** Mirror the cargo hold's ammo into the HUD rows and move the selector. */
+function updateAmmoHud() {
+  const cargo = levelBuilder.getCargo?.();
+  const ammo = cargo?.ammo && typeof cargo.ammo === 'object'
+    ? cargo.ammo
+    : { pulse: 0, missile: 0, heavy: 0, miner: 0 };
+  if (ui.ammoPulse) ui.ammoPulse.textContent = String(Math.max(0, Math.round(ammo.pulse ?? 0)));
+  if (ui.ammoMissile) ui.ammoMissile.textContent = String(Math.max(0, Math.round(ammo.missile ?? 0)));
+  if (ui.ammoHeavy) ui.ammoHeavy.textContent = String(Math.max(0, Math.round(ammo.heavy ?? 0)));
+  if (ui.ammoMiner) ui.ammoMiner.textContent = String(Math.max(0, Math.round(ammo.miner ?? 0)));
+
+  const index = Math.max(0, Math.min(ui.ammoRows.length - 1, levelBuilder.getWeaponIndex?.() ?? 0));
+  const row = ui.ammoRows[index];
+  if (
+    ui.ammoIndicator
+    && row
+    && (index !== lastWeaponIndex || !ui.ammoIndicator.style.getPropertyValue('--h'))
+  ) {
+    ui.ammoIndicator.style.setProperty('--y', `${row.offsetTop}px`);
+    ui.ammoIndicator.style.setProperty('--h', `${row.offsetHeight}px`);
+  }
+  lastWeaponIndex = index;
+  if (ui.cargoMenu && !ui.cargoMenu.hidden) renderCargo();
+}
+
+/** Paint the floating cargo bay / hold panel from the level's cargo record. */
+function renderCargo() {
+  const cargo = levelBuilder.getCargo?.();
+  if (!cargo) return;
+  const ammo = cargo.ammo && typeof cargo.ammo === 'object' ? cargo.ammo : {};
+  if (ui.cargoCapacity) {
+    ui.cargoCapacity.textContent = `${Math.round(Number(cargo.capacity) || 0)} t`;
+  }
+  if (ui.cargoLoot) ui.cargoLoot.textContent = `${Math.round(Number(cargo.loot) || 0)} t`;
+  if (ui.cargoAmmoList) {
+    ui.cargoAmmoList.replaceChildren(...WEAPON_LABELS.map(([key, label]) => {
+      const item = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = label;
+      const count = document.createElement('b');
+      count.textContent = String(Math.max(0, Math.round(ammo[key] ?? 0)));
+      item.append(name, count);
+      return item;
+    }));
+  }
 }
 
 /* The saved hive, floating in the flight screen's bottom-right corner. */
@@ -162,6 +243,9 @@ flightControls.enablePan = false;
 flightControls.enableZoom = true;
 flightControls.rotateSpeed = 0.7;
 flightControls.zoomSpeed = 0.8;
+/* 20° breathing room off both poles stops camera spin at the poles. */
+flightControls.minPolarAngle = THREE.MathUtils.degToRad(20);
+flightControls.maxPolarAngle = THREE.MathUtils.degToRad(160);
 flightControls.target.set(0, 0, 0);
 
 flightScene.add(new THREE.HemisphereLight(0xbcd4ff, 0x05080f, 1.25));
@@ -337,7 +421,7 @@ function scatterDebris({ hullRadius, shipLength }) {
   clearDebris();
 
   /* The small cubes that used to hover around the hull are removed; the hull
-     now carries a shield icosahedron instead (see enterFlight). */
+     now carries a shield model instead (see enterFlight). */
 
   /* 5 violet slabs, each bigger than the hull but never past 2.2× it, held out
      beyond the orbit the camera starts on so they frame the ship. They are
@@ -404,21 +488,47 @@ function enterFlight(selection) {
   const hullSize = bounds.getSize(new THREE.Vector3());
   flightRadius = Math.max(40, hull.radius);
 
-  /* Shield icosahedron around the hull: invisible after a blue flash. */
-  const flightShieldGeometry = new THREE.IcosahedronGeometry(Math.max(2, hull.radius * 1.25), 1);
-  const flightShieldMaterial = new THREE.MeshBasicMaterial({
-    color: 0x3fa9ff,
-    transparent: true,
-    opacity: 1,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    toneMapped: false,
-  });
-  const flightShield = new THREE.Mesh(flightShieldGeometry, flightShieldMaterial);
-  flightShield.name = 'ship-shield';
-  hitbox.add(flightShield);
-  setTimeout(() => { flightShieldMaterial.opacity = 0; }, 1600);
+  /* Shield model around the hull (3dmodels/shield.glb): invisible after a
+     blue flash. The old flight shield, if any, is removed first. */
+  hitbox.getObjectByName('ship-shield')?.removeFromParent();
+  /* The flight camera sits closer to the hull than the level camera, so the
+     shield radius is capped to fit the flight frame. This keeps it the same
+     on-screen size as the level shield instead of filling the view. */
+  const vHalf = THREE.MathUtils.degToRad(flightCamera.fov) / 2;
+  const flightFitDistance = (flightRadius / Math.sin(vHalf)) * 1.12;
+  const flightShieldRadius = Math.min(
+    Math.max(2, hull.radius * 1.25),
+    flightFitDistance * Math.sin(vHalf) * 0.9,
+  );
+  const addFlightShield = (template) => {
+    if (flightShip !== hitbox || stage !== 'flight') return;
+    const material = new THREE.MeshStandardMaterial({
+      color: 0x3fa9ff,
+      emissive: 0x2f9bff,
+      emissiveIntensity: 2,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false,
+    });
+    let shield;
+    if (template) {
+      shield = template.clone(true);
+      shield.traverse((o) => { if (o.isMesh) o.material = material; });
+      shield.scale.setScalar(flightShieldRadius);
+    } else {
+      shield = new THREE.Mesh(new THREE.IcosahedronGeometry(flightShieldRadius, 1), material);
+    }
+    shield.name = 'ship-shield';
+    hitbox.add(shield);
+    setTimeout(() => { material.opacity = 0; }, 1600);
+  };
+  loadShieldTemplate()
+    .then(addFlightShield)
+    .catch(() => addFlightShield(null));
 
   /* Start behind and above the stern, far enough out that the whole hull is in
      frame, with the orbit limits pinned to that framing. */
@@ -484,7 +594,7 @@ function enterFlight(selection) {
   setLoadProgress(0, 'dungeon assets · queued');
 
   ui.dock.style.display = 'none';
-  ui.hint.textContent = 'W A S D thrust · space boost · drag to orbit · scroll to zoom · Enter to teleport';
+  ui.hint.textContent = 'W A S D thrust · hold space boost · drag to orbit · scroll to zoom · Enter to teleport';
   labelRenderer.domElement.style.display = 'none';
 
   renderer.render(flightScene, flightCamera);
@@ -569,11 +679,16 @@ async function enterLevel() {
     levelBuilder.resize();
     levelBuilder.render();
     ui.levelFade.classList.remove('is-on');
-    ui.hint.textContent = 'W A S D thrust · space boost · drag to orbit · scroll to zoom';
+    ui.hint.textContent = 'W A S D thrust · hold space boost · right click fire · wheel changes weapon · drag to orbit';
     labelRenderer.domElement.style.display = 'none';
     document.body.classList.add('in-level');
     if (ui.levelHud) ui.levelHud.hidden = false;
+    lastWeaponIndex = -1;
     updateBoostHud();
+    updateShieldHud();
+    updateAmmoHud();
+    if (ui.cargoMenu) ui.cargoMenu.hidden = true;
+    ui.cargoBtn?.setAttribute('aria-pressed', 'false');
     radarDisplay?.resize();
     radarDisplay?.update(0, levelBuilder.getRadar());
   };
@@ -610,6 +725,8 @@ function abortMission() {
   if (stage !== 'level') return;
   paused = false;
   ui.pauseMenu.hidden = true;
+  if (ui.cargoMenu) ui.cargoMenu.hidden = true;
+  ui.cargoBtn?.setAttribute('aria-pressed', 'false');
   levelBuilder.unload();
   radarDisplay?.reset();
   ui.levelHud.hidden = true;
@@ -631,6 +748,14 @@ function abortMission() {
 ui.escBtn?.addEventListener('click', () => setPaused(true));
 ui.pauseReturn?.addEventListener('click', () => setPaused(false));
 ui.pauseAbort?.addEventListener('click', abortMission);
+
+/* Cargo bay / hold button shows or hides the floating cargo menu. */
+ui.cargoBtn?.addEventListener('click', () => {
+  if (!ui.cargoMenu) return;
+  ui.cargoMenu.hidden = !ui.cargoMenu.hidden;
+  ui.cargoBtn.setAttribute('aria-pressed', String(!ui.cargoMenu.hidden));
+  if (!ui.cargoMenu.hidden) renderCargo();
+});
 
 window.addEventListener('keydown', (event) => {
   if (stage !== 'level' || event.key !== 'Escape') return;
@@ -673,6 +798,18 @@ window.addEventListener('pointerup', (event) => {
   levelBuilder.stopFiring?.();
 });
 
+/* Mouse wheel in the level changes the weapon; the ammo selector scrolls too.
+   Window capture runs before OrbitControls, so the wheel does not zoom. */
+window.addEventListener('wheel', (event) => {
+  if (stage !== 'level' || paused) return;
+  const dir = Math.sign(event.deltaY);
+  if (!dir) return;
+  event.preventDefault();
+  event.stopPropagation();
+  levelBuilder.cycleWeapon?.(dir);
+  updateAmmoHud();
+}, { capture: true, passive: false });
+
 /* Enter teleports out of the flight and into the level. */
 window.addEventListener('keydown', (event) => {
   if (stage !== 'flight' || event.key !== 'Enter') return;
@@ -698,6 +835,8 @@ function frame(now) {
     if (paused) return;
     levelBuilder.update(dt);
     updateBoostHud();
+    updateShieldHud();
+    updateAmmoHud();
     radarDisplay?.update(dt, levelBuilder.getRadar());
     levelBuilder.render();
     return;
@@ -752,6 +891,8 @@ window.addEventListener('resize', () => {
     levelBuilder.resize();
     radarDisplay?.resize();
     radarDisplay?.update(0, levelBuilder.getRadar());
+    lastWeaponIndex = -1;
+    updateAmmoHud();
     levelBuilder.render();
     return;
   }

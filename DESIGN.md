@@ -161,6 +161,8 @@ Model files (loaded with the vendored `GLTFLoader`, cached per file):
   points +X, and measures the hull box and the mount box.
 - `engine.glb`: one engine with a glowing `flame` part. The template puts its
   attach face at z = 0, body and flame toward −Z, centred on x = y = 0.
+- `shield.glb`: the shield model, normalised by `loadShieldTemplate()` to a
+  centred sphere of radius 1 (the caller scales it to the shield radius).
 
 Assembly per roll:
 
@@ -327,11 +329,12 @@ draws after the interior (`renderOrder 10`).
 4. **Child web**: `connectChildren` links each child to its closest
    neighbour, then adds the shortest bridges until the graph is connected.
    Each link becomes a clipped tube from `tubes.js`.
-5. **Buds (grandchildren)**: for each child with radius ≥ 0.8 km, 8–22 buds
+5. **Buds (grandchildren)**: for each child with radius ≥ 0.8 km, 4–11 buds
    are placed on its skin, pushed toward the freest direction (away from the
-   shell, siblings and link tubes) and grown from 0.35 km up to 62% of the
-   parent radius, never entering another solid. Each bud also gets its own
-   small link tube.
+   shell, siblings and link tubes) and grown from 0.35 km up to 72% of the
+   parent radius, never entering another solid. The count is half the earlier
+   8–22 buds, so the buds use the free space and grow slightly larger. Each
+   bud also gets its own small link tube.
 6. **Entries**: the child spheres whose gap to the mother shell is the
    smallest are the entry points. Each has a direction, a start point on the
    child surface and an end point on the shell, shown as a ring/marker and a
@@ -533,8 +536,10 @@ Every link that touches the cavern the ship is in is marked with a glowing
 column (`chamber-links` group in world space, not scaled with the level). Each
 column starts on the cavern wall where the link meets it, at a raycast hit on
 the crust just off the rock, and points inward at the dungeon centre (the
-current cavern's centre). It is capped at `LINK_BEAM_MAX_HEIGHT` (100 m) and
-shortened if rock is in the way. Radius is `LINK_BEAM_RADIUS` (30 m). The material is an additive `ShaderMaterial`: the
+current cavern's centre). It is capped at `LINK_BEAM_MAX_HEIGHT` (200 m) and
+shortened if rock is in the way. Radius is `LINK_BEAM_RADIUS` (30 m). A small
+sphere (`chamber-link-tip`, radius `LINK_TIP_RADIUS` = 9 m) glows at the inner
+tip of each column in the same colour, pulsing with the column. The material is an additive `ShaderMaterial`: the
 bottom (wall base) is brightest and the top fades to transparent, with a slow
 pulse. Colours follow the hive selector: route child → child links use the
 blue → red route gradient, and grandchild → parent links are purple
@@ -542,6 +547,30 @@ blue → red route gradient, and grandchild → parent links are purple
 (route order) and the grandchild `parent` index saved by `saveJointMesh()`.
 `updateLinkMarkers(dt)` checks the chamber the ship is in each frame and
 rebuilds the columns if it changes.
+
+### 7.3.2 Room gate and room counter
+
+The glowing wall columns are the entrances to other rooms. Each rebuild of the
+markers records an `entrances` list: the other room's cave index, the column
+base, inward axis and height. The entrance detection height follows the
+column height (`LINK_BEAM_MAX_HEIGHT`, 200 m; it was 100 m).
+
+- **Counter**: `#roomCounter` sits at the top centre of the HUD. Room 1 is the
+  room the ship first spawned in; the other rooms are numbered in cycle from
+  it (`roomNumberFor`). `syncRoomCounter` writes the number when the chamber
+  changes.
+- **Prompt**: `updateRoomGate` measures the distance from the hull to each
+  entrance column (segment base → tip). Inside `LINK_BEAM_RADIUS + 1.6 ×`
+  hull radius, the floating window `#roomGate` opens and asks
+  `Teleport to room N?`. Leaving `LINK_BEAM_RADIUS + 3.4 ×` hull radius closes
+  it and keeps the ship in the current room. **No, stay** dismisses that
+  entrance until the ship leaves its range.
+- **Yes, teleport**: `teleportShipToCave` hides the hull (`visible = false`),
+  moves it to the picked room beside the entrance that links the two rooms
+  (`wallSpawnRadial`), zeroes velocity, points the nose at the room centre,
+  rebuilds the camera behind the hull and refreshes the markers and counter.
+  The hull becomes visible again after `ROOM_TELEPORT_HIDE_SECONDS` (0.45 s).
+  Entrances stay quiet until the ship leaves every entrance in the new room.
 
 ### 7.4 Spawn (`spawnShip`)
 
@@ -686,7 +715,7 @@ tests only the meshes of nearby caves.
 
 - `#levelHud`: vitals panel (hull health and shield, each with an SVG icon,
   value and bar), ammo panel (pulse, missile and heavy rows with SVG icons
-  and counts), radar tile, reticle, centre crosshair, Esc button. Shown only
+  and counts), radar tile, centre crosshair, Esc button. Shown only
   in the level; `body.in-level` hides the old console and hint. The health,
   shield and ammo values are still static placeholders.
 - Pressing **Esc** in the level, or clicking the HUD **Esc** button, opens the
@@ -863,31 +892,32 @@ the nearest 10. The level stores `level.cargo = { capacity, ammo, loot }`.
 On spawn, ammo is set to 100 tonnes and loot to 0. Cargo is read by
 `levelBuilder.getCargo()`.
 
-**Shield.** The level adds an icosahedron mesh (`level.shield`) as a child of
-the hitbox, radius `1.25 × hullRadius`, blue additive material. On spawn it
-flashes for 1.6 s (opacity 1 → 0) via `level.shieldFlash`, then stays
-invisible. `level.shieldHealth` starts at 100. When a drone reaches the
-player (`onHitPlayer`), `damageShield(10)` reduces health and updates the HUD
-shield bar and value (`#hudShieldBar`, `#hudShieldValue`). Shield health is
-read by `levelBuilder.getShieldHealth()`. There is no auto-refill and no
-shield blocking of enemies in the current code.
+**Shield.** The level adds the `shield.glb` model (`level.shield`, a group)
+as a child of the hitbox, scaled to radius `1.25 × hullRadius`, with a blue
+emissive additive material. On spawn it flashes for 1.6 s via
+`level.shieldFlash`, then stays invisible. `level.shieldHealth` starts at
+100. When a mine or drone hits the shield, `damageShield(10)` reduces health,
+flashes the shield and updates the HUD shield bar and value
+(`#hudShieldBar`, `#hudShieldValue`). Shield health is read by
+`levelBuilder.getShieldHealth()`. The flight screen uses the same shield
+model for its entry flash, capped to fit the closer flight camera frame so
+it does not appear bigger than the level shield.
 
 **Turrets.** During `spawnShip`, the level collects every mesh named
-`ship-turret` from `level.shipMesh` into `level.turrets`. Firing is driven by
-`level.firing` and `level.fireCooldown` (0.1 s = 10 bursts per second).
-`startFiring()` sets `firing = true`, fires once, and sets the cooldown.
-`stopFiring()` clears it. `fireTurrets()` consumes 1 ammo (if any) and, for
-each turret, draws a line from the turret world position to a point
-`camera.position + camera.forward × 150`, and pushes a bullet record
-`{ line, start, end, age, life: 0.45, hit }`. Right mouse button down/up
-calls start/stop while in the level (see `app.js`).
+`ship-turret` from `level.shipMesh` into `level.turrets`. Right mouse button
+down/up calls `startFiring()` / `stopFiring()` while in the level. Firing is
+driven by `level.firing` and `level.fireCooldown`. Each weapon has a fire
+interval (seconds per round): pulse 2.4 s, missile 3 s, heavy 30 s, miner
+0.5 s. Each shot picks one random turret and draws a glowing beam from it
+to the target: the enemy or debris under the crosshair, or a point along
+the view ray at radar range. Beam colours follow the weapon: pulse blue,
+missile orange, heavy red and miner green.
 
-**Bullets and damage.** `updateBullets(dt)` moves each bullet's age, tests
-the bullet segment against every enemy (`pointToSegmentDistance ≤
-bodyRadius + 2`), and on a hit deals 10 health and marks the bullet hit.
-An enemy with health ≤ 0 is marked dead with an `explosionPosition`. Bullets
-fade over 0.45 s then are disposed. Destroyed enemies are removed in
-`updateEnemies` and spawn an explosion.
+**Beams and damage.** `updateBullets(dt)` fades each beam over
+`BULLET_LIFE` (0.6 s), tests the segment against every enemy
+(`pointToSegmentDistance ≤ bodyRadius + 2`), and on a hit deals 10 health
+and marks the shot hit. An enemy with health ≤ 0 is marked dead with an
+`explosionPosition`. Beams are disposed when they fade out.
 
 **Explosions.** `spawnExplosion(position)` creates 18 cubes that fly outward
 and shrink/fade over 1.1 s, then are disposed. Enemies that die (chase or
@@ -923,6 +953,60 @@ stops. Gives up after 10 s and returns to the nearest flock anchor.
 Returning enemies fly to the nearest flock anchor position at their chase
 speed and stop within 6 m.
 
+## 7.12 Controls, weapons, shield, cargo and exhaust (2026-12-19)
+
+**Controls.** Right mouse button fires (hold to repeat at the weapon's fire
+interval: pulse 2.4 s, missile 3 s, heavy 30 s, miner 0.5 s per round). The mouse
+wheel in the level cycles the weapon (`pulse → missile → heavy → miner`); the
+wheel is captured on `window` before `OrbitControls`, so it changes weapon
+instead of zooming. In flight the wheel still zooms. All `OrbitControls` keep
+20° off each pole (`minPolarAngle` 20°, `maxPolarAngle` 160°) so the camera no
+longer spins at the poles.
+
+**Speed.** `ShipController` doubles thrust (`acceleration × 2`) and boost
+(`BOOST_SPEED` 110) for every ship.
+
+**Boost.** Holding space starts a continuous boost; it drains the bar
+(`BOOST_DRAIN_SECONDS` 1.6 s) and stops when the key is released or the bar
+is empty (`boostDepleted`). The bar then refills over `BOOST_REFILL_SECONDS`
+(6 s).
+
+**Engine exhaust.** `ShipController.buildExhaust()` adds one flame mesh to
+each `ship-engine` node. Each flame is an open-ended tapered cylinder
+(`CylinderGeometry(0.05, 1, 1, 16, 1, true)`) with a shader material: emissive
+blue, opaque at the wide end and fading to clear at the tapered tip. It is
+hidden when parked, grows with forward speed, and grows longer (up to ~1.9×)
+while boosting forward.
+
+**Crosshair.** The centre crosshair uses `textures/crosshair1.png` as a CSS
+mask. It stays white and keeps one size for now. `levelBuilder.getAimTarget()`
+still tests the view ray against enemy and debris spheres within radar range
+for the miner.
+
+**Weapons and ammo.** `level.cargo.ammo` is `{ pulse, missile, heavy, miner }`
+(initial 500 / 100 / 10 / 25). Firing spends the selected weapon's ammo and
+`updateAmmoHud()` mirrors the counts into `#hudAmmoPulse`, `#hudAmmoMissile`,
+`#hudAmmoHeavy`, `#hudAmmoMiner`. The rounded `.hud-ammo-indicator` scrolls
+to the selected row with a CSS transform. Bullets reach `radar.maxRadius`
+(1.5 × ship length).
+
+**Miner.** Only works on debris under the crosshair. Firing draws a narrow
+green glowing beam from the ship to the targeted debris and removes
+`MINER_DAMAGE` (10) health per shot. At 0 health the debris piece is removed
+and explodes into tiny green cubes (`spawnDebrisExplosion`); its card is
+removed.
+
+**Cargo menu.** The `Cargo` HUD button toggles `#cargoMenu`, a floating panel
+showing capacity, loot and the ammo count of every weapon, live from
+`level.cargo`.
+
+**Shield.** `level.shieldHealth` is 0–100 and `level.shieldRadius` is
+`hullRadius × 1.25`. While health > 0, chasing enemies stop at the shield
+surface; mines detonate there and call `damageShield(10)`. Each hit flashes
+the shield model (`SHIELD_FLASH_SECONDS` 0.6 s) and resets the calm timer.
+After 10 s without damage, shield health refills to 100% at
+`SHIELD_REFILL_RATE` 25%/s. While health is 0 the shield does not block.
+
 ## 8. Key constants at a glance
 
 | Constant | Value | Where | Meaning |
@@ -930,14 +1014,14 @@ speed and stop within 6 m.
 | `MOTHER_RADIUS` | 50 km | `geometry.js` | Mother sphere radius |
 | `SEED_MIN / SEED_MAX` | 11 / 33 | `geometry.js` | Children per hive |
 | `HEART_RADIUS` | 0.1 km | `geometry.js` | Heart placed within 100 m of centre |
-| `GRANDCHILD_MAX` | 22 | `geometry.js` | Buds per child (min 8) |
+| `GRANDCHILD_MAX` | 11 | `geometry.js` | Buds per child (min 4) |
 | `PATH_MIN/MAX_CHILDREN` | 3 / 5 | selection screen | Route length range |
 | `SLIDE`, `TRANSITION_MS` | 300, 950 ms | selection screen | Hive↔yard transition |
 | `SHIP_CONTROL` | 40 / 0.96 / 3.5 / 0.4 | selection screen | Thrust, damping, turn, bank |
 | `DUNGEON_TO_SHIP_VOLUME` | 26,509 | `levelBuilder.js` | Spawn room volume ÷ hull box volume |
 | `CAMERA_FOCAL_LENGTH_MM` | 24 mm | `levelBuilder.js` | Level camera lens |
 | `CAMERA_DISTANCE_HULL_RADII` | 6 | `levelBuilder.js` | Camera distance from hull |
-| `CAMERA_SIDE_SHIFT` | 0.56 | `levelBuilder.js` | Shift so hull sits left of reticle |
+| `CAMERA_SIDE_SHIFT` | 0.85 | `levelBuilder.js` | Shift so hull sits left of crosshair |
 | `CAMERA_ZOOM_FRACTION` | 0.2 | `levelBuilder.js` | Zoom range ±20% |
 | `CAMERA_WALL_SKIN_FRACTION` | 0.05 | `levelBuilder.js` | Gap kept off rock |
 | `CORE_DIAMETER_HULL_RADII` | 2.4 | `levelBuilder.js` | Core base size |
@@ -957,9 +1041,9 @@ speed and stop within 6 m.
 
 ## 9. Current limitations and open ends
 
-- HUD numbers: hull health and shield are wired to damage; ammo pulse shows
-cargo ammo; cargo panel shows capacity/ammo/loot. Missile and heavy ammo
-rows are still placeholders.
+- HUD numbers: hull health and shield are wired to damage; all four ammo
+rows (pulse, missile, heavy, miner) mirror the cargo hold; the cargo panel
+shows capacity, loot and ammo.
 - Enemies now attack (drone hits damage shield; mines detonate) and die from
 bullets. There is still no hull damage model, no win/lose condition and no
 way to finish a mission except aborting.

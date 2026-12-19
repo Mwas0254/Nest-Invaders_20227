@@ -1186,7 +1186,23 @@ body.minimap-open .dev-console {
   flex-direction: column;
   gap: clamp(6px, 1.3vh, 12px);
 }
+/* Rounded rectangle that scrolls to the selected weapon row. */
+.hud-ammo-indicator {
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  top: 0;
+  height: var(--h, 0px);
+  transform: translateY(var(--y, 0px));
+  border: 2px solid #8ffff2;
+  border-radius: 15px;
+  box-shadow: 0 0 16px rgba(120, 255, 240, 0.65), inset 0 0 10px rgba(120, 255, 240, 0.25);
+  pointer-events: none;
+  transition: transform 180ms ease, height 180ms ease;
+}
 .hud-ammo-row {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: clamp(7px, 0.8vw, 11px);
@@ -1238,6 +1254,7 @@ body.minimap-open .dev-console {
 .hud-ammo-row.ammo-a .ammo-icon { color: #4dffcf; }
 .hud-ammo-row.ammo-b .ammo-icon { color: #ffc857; }
 .hud-ammo-row.ammo-c .ammo-icon { color: #ff8a6b; }
+.hud-ammo-row.ammo-d .ammo-icon { color: #39ff8f; }
 
 .hud-map {
   left: clamp(10px, 1.6vw, 28px);
@@ -1248,18 +1265,6 @@ body.minimap-open .dev-console {
   overflow: hidden;
   color: #f0fffd;
 }
-
-.hud-reticle {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: clamp(120px, 22vw, 320px);
-  transform: translate(-50%, -50%);
-  color: #57e6e0;
-  opacity: 0.95;
-  filter: drop-shadow(0 0 6px rgba(90, 235, 230, 0.5));
-}
-.hud-reticle svg { display: block; width: 100%; height: auto; }
 
 .hud-esc {
   position: absolute;
@@ -1274,6 +1279,97 @@ body.minimap-open .dev-console {
   font: 700 clamp(10px, 1vw, 14px)/1 ui-monospace, "SF Mono", Menlo, monospace;
   letter-spacing: 0.06em;
   pointer-events: auto;
+}
+
+/* Cargo bay / hold button and its floating menu. The button sits across from
+   the pulse ammo row, which starts at the same 37% height on the left. */
+.hud-cargo {
+  position: absolute;
+  top: 37%;
+  right: clamp(10px, 2vw, 34px);
+  padding: clamp(6px, 1vh, 10px) clamp(10px, 1vw, 15px);
+  border: 2px solid rgba(143, 245, 240, 0.7);
+  border-radius: 10px;
+  background: rgba(46, 146, 158, 0.55);
+  color: #f2fffd;
+  font: 700 clamp(9px, 0.9vw, 12px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.cargo-menu {
+  position: absolute;
+  top: calc(37% + clamp(42px, 5vh, 56px));
+  right: clamp(10px, 2vw, 34px);
+  width: min(244px, 72vw);
+  padding: 14px 14px 12px;
+  border: 2px solid rgba(143, 245, 240, 0.7);
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgba(24, 58, 78, 0.92), rgba(8, 22, 36, 0.94));
+  box-shadow: 0 0 28px rgba(90, 230, 235, 0.22), 0 20px 50px -20px rgba(0, 0, 0, 0.9);
+  color: #f2fffd;
+  pointer-events: auto;
+  backdrop-filter: blur(3px);
+}
+.cargo-menu[hidden] { display: none; }
+.cargo-kicker {
+  margin: 0;
+  text-align: center;
+  color: #8ff5f0;
+  font: 700 10px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.cargo-stats {
+  display: flex;
+  gap: 18px;
+  margin: 12px 0 10px;
+  padding: 0 2px;
+}
+.cargo-stats div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cargo-stats dt {
+  font: 600 8.5px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #9fd0d6;
+}
+.cargo-stats dd {
+  margin: 0;
+  font: 700 13px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: #f2fffd;
+}
+.cargo-ammo {
+  list-style: none;
+  margin: 0;
+  padding: 9px 2px 0;
+  border-top: 1px solid rgba(143, 245, 240, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.cargo-ammo li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font: 600 10px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #a9dbe0;
+}
+.cargo-ammo b {
+  font: 700 13px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+  color: #f2fffd;
+  text-shadow: 0 0 10px rgba(160, 245, 255, 0.4);
 }
 
 /* In the level the rough HUD takes over from the hint; the dev console stays
@@ -1389,15 +1485,93 @@ body.in-level .dev-console { z-index: 20; }
 /* The tile is the positioning box for the radar canvas. */
 .hud-map { display: block; }
 
-/* Crosshair "+", pinned exactly to the centre of the screen. */
+/* Room counter at the top centre of the screen. */
+.room-counter {
+  position: absolute;
+  top: clamp(10px, 2.2vh, 26px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: baseline;
+  gap: clamp(6px, 0.7vw, 10px);
+  padding: clamp(5px, 0.8vh, 9px) clamp(12px, 1.3vw, 18px);
+  border: 2px solid rgba(143, 245, 240, 0.75);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(64, 190, 200, 0.78), rgba(28, 118, 138, 0.62));
+  box-shadow: 0 0 20px rgba(90, 230, 235, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: #f2fffd;
+  backdrop-filter: blur(3px);
+  white-space: nowrap;
+}
+.room-counter-kicker {
+  font: 600 clamp(8px, 0.78vw, 11px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #a9dbe0;
+}
+.room-counter-value {
+  font: 700 clamp(14px, 1.6vw, 22px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: #f2fffd;
+  text-shadow: 0 0 10px rgba(160, 245, 255, 0.45);
+}
+
+/* Floating teleport prompt shown near a glowing wall entrance. */
+.room-gate {
+  position: absolute;
+  left: 50%;
+  top: 58%;
+  transform: translateX(-50%);
+  width: min(300px, 82vw);
+  padding: 14px 14px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 2px solid rgba(143, 245, 240, 0.7);
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgba(24, 58, 78, 0.94), rgba(8, 22, 36, 0.96));
+  box-shadow: 0 0 28px rgba(90, 230, 235, 0.24), 0 20px 50px -20px rgba(0, 0, 0, 0.9);
+  color: #f2fffd;
+  pointer-events: auto;
+  backdrop-filter: blur(3px);
+  animation: jointIn 220ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.room-gate[hidden] { display: none; }
+.room-gate-kicker {
+  margin: 0;
+  text-align: center;
+  color: #8ff5f0;
+  font: 700 9.5px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.room-gate-text {
+  margin: 0;
+  text-align: center;
+  font: 600 clamp(12px, 1.1vw, 15px)/1.3 ui-monospace, "SF Mono", Menlo, monospace;
+  color: #f2fffd;
+}
+.room-gate-actions {
+  display: flex;
+  gap: 8px;
+}
+.room-gate-actions .action-btn {
+  flex: 1;
+  padding: 10px 8px;
+}
+
+/* Crosshair graphic (textures/crosshair1.png) pinned to the screen centre.
+   It stays white and keeps one size. */
 .hud-cross {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: clamp(12px, 1.4vw, 22px);
+  width: clamp(28px, 3vw, 52px);
+  aspect-ratio: 1 / 1;
+  background-color: #ffffff;
+  -webkit-mask: url('textures/crosshair1.png') center / contain no-repeat;
+  mask: url('textures/crosshair1.png') center / contain no-repeat;
   transform: translate(-50%, -50%);
-  color: #57e6e0;
-  filter: drop-shadow(0 0 5px rgba(90, 235, 230, 0.6));
+  filter: drop-shadow(0 0 5px rgba(255, 255, 255, 0.55));
 }
-.hud-cross svg { display: block; width: 100%; height: auto; }
 

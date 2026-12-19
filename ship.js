@@ -80,6 +80,25 @@ function materialName(mesh) {
   return mat?.name ?? '';
 }
 
+/* Shield model, normalised to a centred sphere of radius 1. */
+let shieldTemplatePromise = null;
+export function loadShieldTemplate() {
+  if (!shieldTemplatePromise) {
+    shieldTemplatePromise = loadGltfScene('shield.glb').then((scene) => {
+      scene.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(scene);
+      const sphere = box.getBoundingSphere(new THREE.Sphere());
+      const wrap = new THREE.Group();
+      wrap.name = 'shield-template';
+      scene.position.sub(sphere.center);
+      wrap.add(scene);
+      wrap.scale.setScalar(1 / Math.max(sphere.radius, 1e-3));
+      return wrap;
+    });
+  }
+  return shieldTemplatePromise;
+}
+
 let engineTemplatePromise = null;
 
 /**

@@ -610,23 +610,14 @@ export class Enemy {
   updateChase(dt, ctx, shipPos) {
     const g = this.group;
     const dist = g.position.distanceTo(shipPos);
+    /* The live shield stops every incoming enemy at its surface. */
+    const shieldActive = Boolean(ctx.shieldActive) && ctx.shieldRadius > 0;
+    const shieldStop = shieldActive ? ctx.shieldRadius + this.bodyRadius : 0;
+
     if (this.type === 'mine') {
-      if (dist <= 10) {
-        this.dead = true;
-        this.explosionPosition = g.position.clone();
-        this.mode = 'dead';
-        return;
-      }
-      const dir = _next.copy(shipPos).sub(g.position);
-      if (dir.lengthSq() < 1e-6) return;
-      dir.normalize();
-      const next = g.position.clone().addScaledVector(dir, this.chaseSpeed * dt);
-      if (ctx.canOccupy(next, this.bodyRadius)) g.position.copy(next);
-      return;
-    }
-    if (this.type === 'drone') {
-      const hitDist = (ctx.shipRadius || 0) + this.bodyRadius + 4;
-      if (dist <= hitDist) {
+      /* Mines explode on the shield surface (or at 10 m when it is down). */
+      const trigger = shieldActive ? shieldStop : 10;
+      if (dist <= trigger) {
         this.dead = true;
         this.explosionPosition = g.position.clone();
         this.mode = 'dead';
@@ -637,15 +628,35 @@ export class Enemy {
       if (dir.lengthSq() < 1e-6) return;
       dir.normalize();
       const next = g.position.clone().addScaledVector(dir, this.chaseSpeed * dt);
+      if (shieldActive && next.distanceTo(shipPos) < shieldStop) return;
+      if (ctx.canOccupy(next, this.bodyRadius)) g.position.copy(next);
+      return;
+    }
+    if (this.type === 'drone') {
+      if (shieldActive && dist <= shieldStop) return;
+      const hitDist = (ctx.shipRadius || 0) + this.bodyRadius + 4;
+      if (!shieldActive && dist <= hitDist) {
+        this.dead = true;
+        this.explosionPosition = g.position.clone();
+        this.mode = 'dead';
+        return;
+      }
+      const dir = _next.copy(shipPos).sub(g.position);
+      if (dir.lengthSq() < 1e-6) return;
+      dir.normalize();
+      const next = g.position.clone().addScaledVector(dir, this.chaseSpeed * dt);
+      if (shieldActive && next.distanceTo(shipPos) < shieldStop) return;
       if (ctx.canOccupy(next, this.bodyRadius)) g.position.copy(next);
       return;
     }
     /* soldier */
+    if (shieldActive && dist <= shieldStop) return;
     if (dist > 20) {
       const dir = _next.copy(shipPos).sub(g.position);
       if (dir.lengthSq() < 1e-6) return;
       dir.normalize();
       const next = g.position.clone().addScaledVector(dir, this.chaseSpeed * dt);
+      if (shieldActive && next.distanceTo(shipPos) < shieldStop) return;
       if (ctx.canOccupy(next, this.bodyRadius)) g.position.copy(next);
     }
   }

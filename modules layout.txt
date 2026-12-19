@@ -85,7 +85,7 @@ levelBuilder.js                            (client module)
   to the side of the stern at `CAMERA_DISTANCE_HULL_RADII` (6) times the
   hull's bounding radius, so every ship fills the same part of the 24 mm view
   (the reference is a third-person shot from about 26° above the stern).
-  Camera and target are then shifted `CAMERA_SIDE_SHIFT` (0.56) hull radii to
+  Camera and target are then shifted `CAMERA_SIDE_SHIFT` (0.85) hull radii to
   the right, so the ship draws left of the screen centre while the view
   direction stays parallel to the course. `ShipController` keeps that lateral
   offset on its target while flying.
