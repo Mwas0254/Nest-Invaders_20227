@@ -279,6 +279,9 @@
       <ul class="cargo-ammo" id="cargoAmmoList"></ul>
     </section>
 
+    <button class="hud-fire" id="hudFireBtn" type="button" title="Fire turrets">Fire</button>
+    <button class="hud-boost" id="hudBoostBtn" type="button" title="Boost">Boost</button>
+
     <button class="hud-esc" type="button" title="Pause menu">Esc</button>
 
     <!-- Floating debris info cards, placed over debris inside radar range. -->
@@ -292,6 +295,13 @@
       <button class="action-btn lock" id="pauseReturnBtn" type="button">Return to mission</button>
       <button class="action-btn abort" id="pauseAbortBtn" type="button">Abort mission</button>
     </section>
+  </div>
+
+  <div class="mobile-touch-zone" id="mobileTouchZone" aria-hidden="true"></div>
+
+  <div class="mobile-joystick" id="mobileJoystick" hidden aria-hidden="true">
+    <span class="mobile-joystick-base" id="mobileJoystickBase"></span>
+    <span class="mobile-joystick-knob" id="mobileJoystickKnob"></span>
   </div>
 
   <p class="hint" id="hint">drag to orbit · scroll to zoom · click an entry point</p>

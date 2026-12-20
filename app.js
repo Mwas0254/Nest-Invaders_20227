@@ -80,6 +80,12 @@ const ui = {
   loadNote: document.getElementById('loadNote'),
   levelHud: document.getElementById('levelHud'),
   escBtn: document.querySelector('.hud-esc'),
+  fireBtn: document.getElementById('hudFireBtn'),
+  boostBtn: document.getElementById('hudBoostBtn'),
+  mobileTouchZone: document.getElementById('mobileTouchZone'),
+  mobileJoystick: document.getElementById('mobileJoystick'),
+  mobileJoystickBase: document.getElementById('mobileJoystickBase'),
+  mobileJoystickKnob: document.getElementById('mobileJoystickKnob'),
   pauseMenu: document.getElementById('pauseMenu'),
   pauseReturn: document.getElementById('pauseReturnBtn'),
   pauseAbort: document.getElementById('pauseAbortBtn'),
@@ -156,6 +162,16 @@ function updateAmmoHud() {
   }
   lastWeaponIndex = index;
   if (ui.cargoMenu && !ui.cargoMenu.hidden) renderCargo();
+}
+
+/** Mirror the current aim target into the centre crosshair's style. */
+function updateCrosshairState() {
+  const crosshair = ui.crosshair;
+  if (!crosshair) return;
+  crosshair.classList.remove('is-enemy', 'is-debris');
+  const aim = levelBuilder.getAimTarget?.();
+  if (aim?.kind === 'enemy') crosshair.classList.add('is-enemy');
+  else if (aim?.kind === 'debris') crosshair.classList.add('is-debris');
 }
 
 /** Paint the floating cargo bay / hold panel from the level's cargo record. */
@@ -624,6 +640,7 @@ async function enterLevel() {
 
   shipController?.detach();
   shipController = null;
+  mobileThrustKeys.clear();
   flightControls.enabled = false;
   controls.enabled = false;
 
@@ -715,7 +732,7 @@ function setPaused(on) {
   const pilot = levelBuilder.getPilot();
   if (pilot) {
     pilot.enabled = !paused;
-    if (paused) pilot.keys.clear();
+    if (paused) { pilot.keys.clear(); pilot.mobileKeys?.clear(); }
   }
   levelBuilder.render();
 }
@@ -728,6 +745,8 @@ function abortMission() {
   if (ui.cargoMenu) ui.cargoMenu.hidden = true;
   ui.cargoBtn?.setAttribute('aria-pressed', 'false');
   levelBuilder.unload();
+  clearMobileThrust();
+  releaseMobileBoost();
   radarDisplay?.reset();
   ui.levelHud.hidden = true;
   document.body.classList.remove('in-level');
@@ -819,6 +838,185 @@ window.addEventListener('keydown', (event) => {
 });
 
 /* ------------------------------------------------------------------ *
+ *  Ammo tap-to-select: tapping a row in the ammo HUD picks that weapon.
+ * ------------------------------------------------------------------ */
+
+ui.ammoRows.forEach((row, index) => {
+  row.style.cursor = 'pointer';
+  row.addEventListener('click', () => {
+    if (stage !== 'level' || paused) return;
+    levelBuilder.setWeaponIndex?.(index);
+    updateAmmoHud();
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ *  Mobile fire button: hold to fire while the level is running.
+ * ------------------------------------------------------------------ */
+
+let mobileFireHeld = false;
+const releaseMobileFire = () => {
+  if (!mobileFireHeld) return;
+  mobileFireHeld = false;
+  if (stage === 'level') levelBuilder.stopFiring?.();
+};
+ui.fireBtn?.addEventListener('pointerdown', (event) => {
+  if (stage !== 'level' || paused) return;
+  event.preventDefault();
+  mobileFireHeld = true;
+  levelBuilder.startFiring?.();
+});
+ui.fireBtn?.addEventListener('pointerup', releaseMobileFire);
+ui.fireBtn?.addEventListener('pointerleave', releaseMobileFire);
+ui.fireBtn?.addEventListener('pointercancel', releaseMobileFire);
+window.addEventListener('blur', releaseMobileFire);
+
+/* ------------------------------------------------------------------ *
+ *  Mobile boost button: hold to boost while flying or in a mission.
+ * ------------------------------------------------------------------ */
+
+let mobileBoostHeld = false;
+const releaseMobileBoost = () => {
+  if (!mobileBoostHeld) return;
+  mobileBoostHeld = false;
+  const pilot = activePilot();
+  pilot?.stopBoost?.();
+};
+ui.boostBtn?.addEventListener('pointerdown', (event) => {
+  const inPlay = stage === 'flight' || stage === 'level';
+  if (!inPlay || paused) return;
+  event.preventDefault();
+  mobileBoostHeld = true;
+  activePilot()?.startBoost?.();
+});
+ui.boostBtn?.addEventListener('pointerup', releaseMobileBoost);
+ui.boostBtn?.addEventListener('pointerleave', releaseMobileBoost);
+ui.boostBtn?.addEventListener('pointercancel', releaseMobileBoost);
+window.addEventListener('blur', releaseMobileBoost);
+
+/* ------------------------------------------------------------------ *
+ *  Mobile floating joystick on the left half of the screen.
+ * ------------------------------------------------------------------ */
+
+const MOBILE_JOYSTICK_RADIUS = 52;
+let mobileJoystickTouchId = null;
+const mobileJoystickOrigin = { x: 0, y: 0 };
+const mobileThrustKeys = new Set();
+
+function mobileControlsEnabled() {
+  return (
+    window.matchMedia('(pointer: coarse)').matches &&
+    (navigator.maxTouchPoints || 0) > 0
+  );
+}
+
+function activePilot() {
+  if (stage === 'level') return levelBuilder.getPilot?.() ?? null;
+  if (stage === 'flight') return shipController ?? null;
+  return null;
+}
+
+function setMobileThrust(keys) {
+  const pilot = activePilot();
+  if (!pilot?.mobileKeys) return;
+  for (const key of mobileThrustKeys) pilot.mobileKeys.delete(key);
+  mobileThrustKeys.clear();
+  for (const key of keys) {
+    mobileThrustKeys.add(key);
+    pilot.mobileKeys.add(key);
+  }
+}
+
+function clearMobileThrust() {
+  setMobileThrust(new Set());
+}
+
+function showMobileJoystick(x, y) {
+  const el = ui.mobileJoystick;
+  if (!el) return;
+  el.style.left = `${x - MOBILE_JOYSTICK_RADIUS}px`;
+  el.style.top = `${y - MOBILE_JOYSTICK_RADIUS}px`;
+  el.hidden = false;
+  el.classList.add('is-active');
+  if (ui.mobileJoystickKnob) {
+    ui.mobileJoystickKnob.style.transform = 'translate(0px, 0px)';
+  }
+}
+
+function hideMobileJoystick() {
+  const el = ui.mobileJoystick;
+  if (!el) return;
+  el.hidden = true;
+  el.classList.remove('is-active');
+  if (ui.mobileJoystickKnob) {
+    ui.mobileJoystickKnob.style.transform = 'translate(0px, 0px)';
+  }
+}
+
+function updateMobileJoystick(clientX, clientY) {
+  const dx = clientX - mobileJoystickOrigin.x;
+  const dy = clientY - mobileJoystickOrigin.y;
+  const dist = Math.hypot(dx, dy);
+  const scale = dist > MOBILE_JOYSTICK_RADIUS ? MOBILE_JOYSTICK_RADIUS / dist : 1;
+  const knobX = dx * scale;
+  const knobY = dy * scale;
+  if (ui.mobileJoystickKnob) {
+    ui.mobileJoystickKnob.style.transform = `translate(${knobX}px, ${knobY}px)`;
+  }
+  const threshold = 12;
+  const keys = new Set();
+  if (dy < -threshold) keys.add('w');
+  if (dy > threshold) keys.add('s');
+  if (dx < -threshold) keys.add('a');
+  if (dx > threshold) keys.add('d');
+  setMobileThrust(keys);
+}
+
+window.addEventListener('touchstart', (event) => {
+  if (!mobileControlsEnabled()) return;
+  if (stage !== 'flight' && stage !== 'level') return;
+  if (mobileJoystickTouchId !== null) return;
+  if (paused) return;
+  for (const touch of event.changedTouches) {
+    if (touch.clientX < window.innerWidth * 0.5) {
+      mobileJoystickTouchId = touch.identifier;
+      mobileJoystickOrigin.x = touch.clientX;
+      mobileJoystickOrigin.y = touch.clientY;
+      showMobileJoystick(touch.clientX, touch.clientY);
+      updateMobileJoystick(touch.clientX, touch.clientY);
+      event.preventDefault();
+      break;
+    }
+  }
+}, { passive: false });
+
+window.addEventListener('touchmove', (event) => {
+  if (mobileJoystickTouchId === null) return;
+  for (const touch of event.changedTouches) {
+    if (touch.identifier === mobileJoystickTouchId) {
+      updateMobileJoystick(touch.clientX, touch.clientY);
+      event.preventDefault();
+      break;
+    }
+  }
+}, { passive: false });
+
+function endMobileJoystick(touch) {
+  if (touch.identifier !== mobileJoystickTouchId) return;
+  mobileJoystickTouchId = null;
+  hideMobileJoystick();
+  clearMobileThrust();
+}
+
+window.addEventListener('touchend', (event) => {
+  for (const touch of event.changedTouches) endMobileJoystick(touch);
+});
+
+window.addEventListener('touchcancel', (event) => {
+  for (const touch of event.changedTouches) endMobileJoystick(touch);
+});
+
+/* ------------------------------------------------------------------ *
  *  Loop
  * ------------------------------------------------------------------ */
 
@@ -829,6 +1027,15 @@ function frame(now) {
   const dt = (now - lastFrame) / 1000;
   lastFrame = now;
 
+  /* Keep the mobile touch zone active only while a mission is being flown. */
+  if (ui.mobileTouchZone) {
+    const mobile = mobileControlsEnabled();
+    const inPlay = stage === 'flight' || stage === 'level';
+    ui.mobileTouchZone.style.display = mobile ? 'block' : 'none';
+    ui.mobileTouchZone.style.pointerEvents =
+      mobile && inPlay && !paused ? 'auto' : 'none';
+  }
+
   if (stage === 'level') {
     /* The paused mission keeps its last frame: nothing moves and nothing is
        redrawn until the menu closes. */
@@ -837,6 +1044,7 @@ function frame(now) {
     updateBoostHud();
     updateShieldHud();
     updateAmmoHud();
+    updateCrosshairState();
     radarDisplay?.update(dt, levelBuilder.getRadar());
     levelBuilder.render();
     return;

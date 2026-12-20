@@ -1203,6 +1203,8 @@ body.minimap-open .dev-console {
 .hud-ammo-row {
   position: relative;
   z-index: 1;
+  pointer-events: auto;
+  cursor: pointer;
   display: flex;
   align-items: center;
   gap: clamp(7px, 0.8vw, 11px);
@@ -1560,18 +1562,127 @@ body.in-level .dev-console { z-index: 20; }
   padding: 10px 8px;
 }
 
-/* Crosshair graphic (textures/crosshair1.png) pinned to the screen centre.
-   It stays white and keeps one size. */
+/* Crosshair graphic pinned to the screen centre. The graphic and size change
+   with the aim target: default crosshair1, debris crosshair2, enemy crosshair3. */
 .hud-cross {
   position: absolute;
   left: 50%;
   top: 50%;
   width: clamp(28px, 3vw, 52px);
   aspect-ratio: 1 / 1;
-  background-color: #ffffff;
-  -webkit-mask: url('textures/crosshair1.png') center / contain no-repeat;
-  mask: url('textures/crosshair1.png') center / contain no-repeat;
+  background: url('textures/crosshair1.png') center / contain no-repeat;
   transform: translate(-50%, -50%);
   filter: drop-shadow(0 0 5px rgba(255, 255, 255, 0.55));
+  transition: transform 0.12s ease, filter 0.12s ease, background-image 0.12s ease;
+}
+.hud-cross.is-debris {
+  background-image: url('textures/crosshair2.png');
+  transform: translate(-50%, -50%) scale(1.35);
+  filter: drop-shadow(0 0 6px rgba(4, 255, 0, 0.65));
+}
+.hud-cross.is-enemy {
+  background-image: url('textures/crosshair3.png');
+  transform: translate(-50%, -50%) scale(1.35);
+  filter: drop-shadow(0 0 6px rgba(255, 0, 0, 0.65));
 }
 
+
+
+/* Mobile-only fire button: sits in the top-right corner, a few spaces away
+   from the Esc button. */
+.hud-fire {
+  display: none;
+  position: absolute;
+  top: clamp(10px, 2.2vh, 26px);
+  right: clamp(84px, 9vw, 112px);
+  min-width: clamp(46px, 4.4vw, 68px);
+  padding: clamp(6px, 1vh, 10px) clamp(10px, 1.2vw, 16px);
+  border: 2px solid rgba(255, 120, 90, 0.75);
+  border-radius: 10px;
+  background: rgba(180, 55, 40, 0.6);
+  color: #fff3ef;
+  font: 700 clamp(10px, 1vw, 14px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+/* Floating joystick: shown only on touch / small screens. */
+.mobile-joystick {
+  display: none;
+  position: fixed;
+  width: 104px;
+  height: 104px;
+  z-index: 40;
+  pointer-events: none;
+}
+.mobile-joystick.is-active {
+  display: block;
+}
+.mobile-joystick-base {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(143, 245, 240, 0.55);
+  background: radial-gradient(circle, rgba(46, 146, 158, 0.28), rgba(8, 22, 36, 0.4));
+  box-shadow: 0 0 18px rgba(90, 230, 235, 0.2);
+}
+.mobile-joystick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(200, 255, 250, 0.9), rgba(46, 146, 158, 0.85));
+  box-shadow: 0 0 14px rgba(143, 245, 240, 0.6);
+  transition: transform 0.04s linear;
+}
+
+@media (pointer: coarse) {
+  .hud-fire { display: inline-block; }
+}
+
+.mobile-touch-zone {
+  display: none;
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 50%;
+  height: 100%;
+  z-index: 39;
+  touch-action: none;
+  background: transparent;
+}
+@media (pointer: coarse) {
+  .mobile-touch-zone { display: block; }
+}
+
+.hud-boost {
+  display: none;
+  position: absolute;
+  top: clamp(62px, 7.4vh, 78px);
+  right: clamp(84px, 9vw, 112px);
+  min-width: clamp(46px, 4.4vw, 68px);
+  padding: clamp(6px, 1vh, 10px) clamp(10px, 1.2vw, 16px);
+  border: 2px solid rgba(120, 170, 255, 0.75);
+  border-radius: 10px;
+  background: rgba(40, 80, 180, 0.6);
+  color: #eef4ff;
+  font: 700 clamp(10px, 1vw, 14px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+@media (pointer: coarse) {
+  .hud-boost { display: inline-block; }
+}

@@ -2545,6 +2545,14 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return getWeapon();
   }
 
+  function setWeaponIndex(index) {
+    const n = WEAPON_ORDER.length;
+    const i = Number(index);
+    if (!Number.isFinite(i)) return getWeapon();
+    level.weaponIndex = ((Math.round(i) % n) + n) % n;
+    return getWeapon();
+  }
+
   /**
    * What sits under the centre of the screen (the crosshair): the nearest
    * enemy or debris piece whose sphere the view ray enters, within radar range.
@@ -2554,31 +2562,54 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     if (!level.shipHitbox) return null;
     camera.getWorldDirection(_aimDir);
     const origin = camera.position;
-    const maxRange = radar.maxRadius > 0 ? radar.maxRadius : 300;
+    /* Cast a ray from the centre of the screen (the crosshair) and test it
+       against each enemy/debris body sphere. The crosshair reacts whenever
+       the ray actually enters a body, no matter how far along the ray that
+       body sits (within radar range). */
     let best = null;
+    let bestPerp = Infinity;
     let bestT = Infinity;
 
     for (const enemy of level.enemies) {
       if (enemy.dead) continue;
       _aimTo.copy(enemy.group.position).sub(origin);
+      const centerDistSq = _aimTo.lengthSq();
       const t = _aimTo.dot(_aimDir);
-      if (t <= 0 || t > maxRange + enemy.bodyRadius) continue;
-      const perp = _aimTo.addScaledVector(_aimDir, -t).length();
-      if (perp > enemy.bodyRadius) continue;
-      if (t < bestT) {
-        bestT = t;
+      if (t <= 0) continue;
+      const r = enemy.bodyRadius;
+      /* Ray-sphere intersection: does the view ray enter the body sphere? */
+      const perpSq = centerDistSq - t * t;
+      if (perpSq > r * r) continue;
+      const thc = Math.sqrt(Math.max(0, r * r - perpSq));
+      const tEntry = t - thc;
+      const tExit = t + thc;
+      if (tExit < 0) continue;
+      const hitT = tEntry > 0 ? tEntry : 0;
+      const perp = Math.sqrt(Math.max(0, perpSq));
+      if (perp < bestPerp - 1e-6 || (Math.abs(perp - bestPerp) <= 1e-6 && hitT < bestT)) {
+        bestPerp = perp;
+        bestT = hitT;
         best = { kind: 'enemy', id: enemy.id };
       }
     }
 
     for (const debris of level.debris) {
       _aimTo.copy(debris.group.position).sub(origin);
+      const centerDistSq = _aimTo.lengthSq();
       const t = _aimTo.dot(_aimDir);
-      if (t <= 0 || t > maxRange + debris.reach) continue;
-      const perp = _aimTo.addScaledVector(_aimDir, -t).length();
-      if (perp > Math.max(debris.reach * 0.9, 1)) continue;
-      if (t < bestT) {
-        bestT = t;
+      if (t <= 0) continue;
+      const r = Math.max(debris.reach, 0.5);
+      const perpSq = centerDistSq - t * t;
+      if (perpSq > r * r) continue;
+      const thc = Math.sqrt(Math.max(0, r * r - perpSq));
+      const tEntry = t - thc;
+      const tExit = t + thc;
+      if (tExit < 0) continue;
+      const hitT = tEntry > 0 ? tEntry : 0;
+      const perp = Math.sqrt(Math.max(0, perpSq));
+      if (perp < bestPerp - 1e-6 || (Math.abs(perp - bestPerp) <= 1e-6 && hitT < bestT)) {
+        bestPerp = perp;
+        bestT = hitT;
         best = { kind: 'debris', id: debris.id };
       }
     }
@@ -2880,6 +2911,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     startFiring,
     stopFiring,
     cycleWeapon,
+    setWeaponIndex,
     getWeapon,
     getWeaponIndex,
     getAimTarget: () => level.aimTarget,
