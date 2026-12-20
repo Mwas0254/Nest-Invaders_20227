@@ -126,6 +126,7 @@ export class ShipController {
 
     /* Key states, normalised to lowercase. */
     this.keys = new Set();
+    this.mobileKeys = new Set();
     this._boostHeld = false;
 
     this.enabled = true;
@@ -172,6 +173,7 @@ export class ShipController {
 
     this._onBlur = () => {
       this.keys.clear();
+      this.mobileKeys.clear();
       this._boostHeld = false;
     };
 
@@ -179,6 +181,11 @@ export class ShipController {
     this._blockMiddle = (event) => {
       if (event.button === 1) event.preventDefault();
     };
+  }
+
+  /** True if a thrust key is held by keyboard or mobile joystick. */
+  hasKey(key) {
+    return this.keys.has(key) || this.mobileKeys.has(key);
   }
 
   attach() {
@@ -200,6 +207,7 @@ export class ShipController {
     this.domElement.removeEventListener('pointerdown', this._blockMiddle);
     this.domElement.removeEventListener('mousedown', this._blockMiddle);
     this.keys.clear();
+    this.mobileKeys.clear();
     this._boostHeld = false;
     this.disposeExhaust();
   }
@@ -269,16 +277,20 @@ export class ShipController {
     this._boostHeld = true;
   }
 
+  /** Mobile boost button helpers. */
+  startBoost() { this.tryBoost(); }
+  stopBoost() { this._boostHeld = false; }
+
   /** Direction the held keys push the ship in, in the camera's frame. */
   thrustDirection(target = this._thrust) {
     this.camera.getWorldDirection(this._forward);
     this._right.crossVectors(this._forward, this.camera.up).normalize();
 
     target.set(0, 0, 0);
-    if (this.keys.has('w')) target.add(this._forward);
-    if (this.keys.has('s')) target.sub(this._forward);
-    if (this.keys.has('d')) target.add(this._right);
-    if (this.keys.has('a')) target.sub(this._right);
+    if (this.hasKey('w')) target.add(this._forward);
+    if (this.hasKey('s')) target.sub(this._forward);
+    if (this.hasKey('d')) target.add(this._right);
+    if (this.hasKey('a')) target.sub(this._right);
 
     if (target.lengthSq() > 0) target.normalize();
     return target;
@@ -293,7 +305,7 @@ export class ShipController {
     const reference = Math.max(1e-3, 12 * bs.speedMultiplier);
 
     let factor = Math.max(0, Math.min(1, forwardSpeed / reference));
-    if (this.keys.has('w')) factor = Math.max(factor, 0.35);
+    if (this.hasKey('w')) factor = Math.max(factor, 0.35);
     if (boostingForward) factor = Math.max(factor, 1) + 0.9;
 
     this._exhaustFactor += (factor - this._exhaustFactor) * (1 - Math.exp(-8 * dt));
@@ -368,10 +380,10 @@ export class ShipController {
     }
 
     const thrust = this._thrust.set(0, 0, 0);
-    if (this.keys.has('w')) thrust.add(forward);
-    if (this.keys.has('s')) thrust.sub(forward);
-    if (this.keys.has('d')) thrust.add(right);
-    if (this.keys.has('a')) thrust.sub(right);
+    if (this.hasKey('w')) thrust.add(forward);
+    if (this.hasKey('s')) thrust.sub(forward);
+    if (this.hasKey('d')) thrust.add(right);
+    if (this.hasKey('a')) thrust.sub(right);
 
     const thrusting = thrust.lengthSq() > 0;
 
@@ -402,7 +414,7 @@ export class ShipController {
     }
 
     /* ---- banking while strafing, easing back to level ---- */
-    const strafe = (this.keys.has('d') ? 1 : 0) - (this.keys.has('a') ? 1 : 0);
+    const strafe = (this.hasKey('d') ? 1 : 0) - (this.hasKey('a') ? 1 : 0);
     const targetBank = thrusting ? strafe * this.state.bankAngle : 0;
     this.state.currentBank +=
       (targetBank - this.state.currentBank) * (1 - Math.exp(-this.state.turnSpeed * delta));
