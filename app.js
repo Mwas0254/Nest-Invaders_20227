@@ -12,7 +12,7 @@ import { CSS2DRenderer } from './vendor/jsm/renderers/CSS2DRenderer.js';
 import { ShipController } from './shipController.js';
 import { createDungeonShipSelectionScreen } from './dungeonShipSelectionScreen.js';
 import { createLevelBuilderModule } from './levelBuilder.js';
-import { createFlightMinimap } from './flightMinimap.js';
+import { createJointMinimap } from './flightMinimap.js';
 import { loadShieldTemplate } from './ship.js';
 import { createRadarDisplay } from './radarDisplay.js';
 
@@ -110,6 +110,7 @@ const ui = {
   cargoCapacity: document.getElementById('cargoCapacity'),
   cargoLoot: document.getElementById('cargoLoot'),
   cargoAmmoList: document.getElementById('cargoAmmoList'),
+  cargoDebrisList: document.getElementById('cargoDebrisList'),
 };
 
 const WEAPON_LABELS = [
@@ -139,6 +140,13 @@ function updateShieldHud() {
   if (ui.shieldBar) ui.shieldBar.style.width = `${health}%`;
 }
 
+/** Ammo readout for the HUD and cargo menu; endless ammo shows an infinity symbol. */
+function ammoText(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '\u221e';
+  return String(Math.max(0, Math.round(n)));
+}
+
 /** Mirror the cargo hold's ammo into the HUD rows and move the selector. */
 function updateAmmoHud() {
   const cargo = levelBuilder.getCargo?.();
@@ -148,7 +156,7 @@ function updateAmmoHud() {
   if (ui.ammoPulse) ui.ammoPulse.textContent = String(Math.max(0, Math.round(ammo.pulse ?? 0)));
   if (ui.ammoMissile) ui.ammoMissile.textContent = String(Math.max(0, Math.round(ammo.missile ?? 0)));
   if (ui.ammoHeavy) ui.ammoHeavy.textContent = String(Math.max(0, Math.round(ammo.heavy ?? 0)));
-  if (ui.ammoMiner) ui.ammoMiner.textContent = String(Math.max(0, Math.round(ammo.miner ?? 0)));
+  if (ui.ammoMiner) ui.ammoMiner.textContent = ammoText(ammo.miner);
 
   const index = Math.max(0, Math.min(ui.ammoRows.length - 1, levelBuilder.getWeaponIndex?.() ?? 0));
   const row = ui.ammoRows[index];
@@ -189,15 +197,47 @@ function renderCargo() {
       const name = document.createElement('span');
       name.textContent = label;
       const count = document.createElement('b');
-      count.textContent = String(Math.max(0, Math.round(ammo[key] ?? 0)));
+      count.textContent = ammoText(ammo[key]);
       item.append(name, count);
       return item;
     }));
   }
+  if (ui.cargoDebrisList) {
+    const list = Array.isArray(cargo.debris) ? cargo.debris : [];
+    if (!list.length) {
+      const empty = document.createElement('li');
+      empty.className = 'is-empty';
+      empty.textContent = 'none yet';
+      ui.cargoDebrisList.replaceChildren(empty);
+    } else {
+      /* Group the same debris kind into one row with a count. */
+      const counts = new Map();
+      for (const piece of list) {
+        const key = `${piece.name ?? piece.label ?? 'debris'}\u0000${piece.type ?? ''}`;
+        const entry = counts.get(key) ?? {
+          name: piece.name ?? piece.label ?? 'debris',
+          type: piece.type ?? '',
+          count: 0,
+        };
+        entry.count += 1;
+        counts.set(key, entry);
+      }
+      ui.cargoDebrisList.replaceChildren(...[...counts.values()].map((entry) => {
+        const item = document.createElement('li');
+        const name = document.createElement('span');
+        name.textContent = entry.name;
+        const count = document.createElement('span');
+        count.className = 'cargo-debris-count';
+        count.textContent = `×${entry.count}`;
+        item.append(name, count);
+        return item;
+      }));
+    }
+  }
 }
 
-/* The saved hive, floating in the flight screen's bottom-right corner. */
-const minimap = createFlightMinimap({
+/* The saved joint route, floating in the bottom-right corner of flight and level. */
+const minimap = createJointMinimap({
   canvas: ui.minimapCanvas,
   card: ui.minimap,
   nameEl: ui.minimapName,
@@ -597,12 +637,14 @@ function enterFlight(selection) {
   shipController.attach();
   screen.setStage('flight');
 
-  /* The corner minimap: the locked hive as an independent copy, floating and
-     turning while the hull flies. */
+  /* The corner minimap: the locked joint route and the hive around it, the same
+     card the ship yard shows, floating and turning while the hull flies. */
   minimap?.show({
-    mesh: selection.savedMeshCopy ?? selection.savedMesh,
-    entryPoint: selection.entryPoint,
-    name: selection.hiveName,
+    hive: selection.hiveName,
+    geometry: (selection.savedMeshCopy ?? selection.savedMesh)?.geometry,
+    entry: selection.entryPoint,
+    heart: selection.heart,
+    route: selection.route,
   });
 
   /* The load bar waits under the menu until the level builder is started. */
@@ -685,7 +727,6 @@ async function enterLevel() {
     ui.banner.hidden = true;
     ui.banner.classList.remove('is-locked', 'is-fading');
     ui.loadPanel.hidden = true;
-    minimap?.hide();
     ui.levelFade.classList.add('is-on');
   };
 
@@ -708,6 +749,9 @@ async function enterLevel() {
     ui.cargoBtn?.setAttribute('aria-pressed', 'false');
     radarDisplay?.resize();
     radarDisplay?.update(0, levelBuilder.getRadar());
+    minimap?.resize();
+    updateMinimapShip();
+    minimap?.update(performance.now(), 0);
   };
 
   setTimeout(fadeOutBanner, LOCK_HOLD_MS);
@@ -723,6 +767,19 @@ async function enterLevel() {
  * ------------------------------------------------------------------ */
 
 let paused = false;
+
+/** Feed the player's level position to the minimap as a green dot. */
+function updateMinimapShip() {
+  const scale = levelBuilder.getLevel()?.levelScale;
+  const position = levelBuilder.getPlayerPosition?.();
+  if (!position || !(scale > 0)) {
+    minimap?.setShip(null);
+    return;
+  }
+  /* levelRoot scales the baked hive by `scale` and moves its centre to the
+     origin; the minimap holds the same centred mesh, so divide by the scale. */
+  minimap?.setShip({ x: position.x / scale, y: position.y / scale, z: position.z / scale });
+}
 
 /** Open or close the floating mission menu; the level is frozen while open. */
 function setPaused(on) {
@@ -748,6 +805,7 @@ function abortMission() {
   clearMobileThrust();
   releaseMobileBoost();
   radarDisplay?.reset();
+  minimap?.hide();
   ui.levelHud.hidden = true;
   document.body.classList.remove('in-level');
   ui.levelFade.classList.remove('is-on');
@@ -1046,6 +1104,8 @@ function frame(now) {
     updateAmmoHud();
     updateCrosshairState();
     radarDisplay?.update(dt, levelBuilder.getRadar());
+    updateMinimapShip();
+    minimap?.update(now, dt);
     levelBuilder.render();
     return;
   }
@@ -1075,6 +1135,8 @@ function frame(now) {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   if (stage === 'level') {
+    updateMinimapShip();
+    minimap?.update(performance.now(), 0);
     levelBuilder.render();
     return;
   }
@@ -1099,6 +1161,9 @@ window.addEventListener('resize', () => {
     levelBuilder.resize();
     radarDisplay?.resize();
     radarDisplay?.update(0, levelBuilder.getRadar());
+    minimap?.resize();
+    updateMinimapShip();
+    minimap?.update(performance.now(), 0);
     lastWeaponIndex = -1;
     updateAmmoHud();
     levelBuilder.render();

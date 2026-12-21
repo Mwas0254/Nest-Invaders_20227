@@ -35,6 +35,7 @@ import { buildLinkTubes, clipToSolids, linkTubeBlockers } from './tubes.js';
 import { hiveName } from './names.js';
 import { SHIP_CLASSES, rollShipSpec, buildShip, buildShipHitbox } from './ship.js';
 import { MotherSphere } from './motherSphere.js';
+import { createJointMinimap } from './flightMinimap.js';
 
 const CHILD_LINK_TUBE = { ratio: 0.2, minRadius: 0.3, maxRadius: 1.1, radial: 12 };
 const GRAND_LINK_TUBE = { ratio: 0.16, minRadius: 0.12, maxRadius: 0.85, radial: 8 };
@@ -1054,306 +1055,26 @@ export function createDungeonShipSelectionScreen({
    *  The saved joint, spinning in the corner of the next menu
    * ---------------------------------------------------------------- */
 
-  const mini = {
-    renderer: null,
-    scene: null,
-    camera: null,
-    group: null,
-    glow: null,
-    markers: [],
-    visible: false,
-    hover: false,
-  };
-
-  function initJointMini() {
-    if (mini.renderer) return;
-
-    const miniRenderer = new THREE.WebGLRenderer({
-      canvas: ui.jointMiniCanvas,
-      antialias: true,
-      alpha: true,
-    });
-    miniRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    miniRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-    miniRenderer.toneMappingExposure = 1.2;
-
-    const miniScene = new THREE.Scene();
-    miniScene.add(new THREE.HemisphereLight(0xa9c9ff, 0x080e18, 1.8));
-
-    const sun = new THREE.DirectionalLight(0xffffff, 2.8);
-    sun.position.set(3.4, 5.2, 4.2);
-    miniScene.add(sun);
-
-    const rim = new THREE.DirectionalLight(0x4f8cff, 2.4);
-    rim.position.set(-4.2, -1.6, -3.4);
-    miniScene.add(rim);
-
-    mini.renderer = miniRenderer;
-    mini.scene = miniScene;
-    mini.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 4000);
-    mini.group = new THREE.Group();
-    miniScene.add(mini.group);
-  }
-
-  /** Where a point sits on the route: 0 at the entry, 1 at the heart. */
-  function routeProgress(x, y, z, head, tail) {
-    const ax = tail.x - head.x;
-    const ay = tail.y - head.y;
-    const az = tail.z - head.z;
-    const lengthSq = ax * ax + ay * ay + az * az;
-    if (lengthSq < 1e-6) return 0;
-    return clamp01(((x - head.x) * ax + (y - head.y) * ay + (z - head.z) * az) / lengthSq);
-  }
-
-  /** The route's own blue → red, sampled per vertex along entry → heart. */
-  function paintGradient(geometry, head, tail) {
-    const pos = geometry.getAttribute('position');
-    const colors = new Float32Array(pos.count * 3);
-    const color = new THREE.Color();
-
-    for (let i = 0; i < pos.count; i++) {
-      const t = routeProgress(pos.getX(i), pos.getY(i), pos.getZ(i), head, tail);
-      color.copy(PATH_BLUE).lerp(PATH_RED, t);
-      colors[i * 3] = color.r;
-      colors[i * 3 + 1] = color.g;
-      colors[i * 3 + 2] = color.b;
-    }
-
-    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  }
-
-  /** A shell pushed out along the normals, so the glow hugs the saved silhouette. */
-  function glowShell(geometry, push) {
-    const shell = geometry.clone();
-    const pos = shell.getAttribute('position');
-    const nrm = shell.getAttribute('normal');
-
-    if (nrm) {
-      for (let i = 0; i < pos.count; i++) {
-        pos.setXYZ(
-          i,
-          pos.getX(i) + nrm.getX(i) * push,
-          pos.getY(i) + nrm.getY(i) * push,
-          pos.getZ(i) + nrm.getZ(i) * push,
-        );
-      }
-      pos.needsUpdate = true;
-      shell.computeVertexNormals();
-      shell.computeBoundingSphere();
-    }
-
-    return shell;
-  }
-
-  /** A bead that reads on top of the mesh, so the route's two ends stay visible. */
-  function miniMarker(color, radius) {
-    const marker = new THREE.Group();
-
-    const core = new THREE.Mesh(
-      new THREE.SphereGeometry(radius, 16, 12),
-      new THREE.MeshBasicMaterial({ color, toneMapped: false, depthTest: false }),
-    );
-    core.renderOrder = 8;
-    core.userData.ownGeometry = true;
-    marker.add(core);
-
-    const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(radius * 2.4, 16, 12),
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 0.26,
-        blending: THREE.AdditiveBlending,
-        depthTest: false,
-        depthWrite: false,
-        toneMapped: false,
-      }),
-    );
-    halo.renderOrder = 7;
-    halo.userData.ownGeometry = true;
-    marker.add(halo);
-
-    /* A ring that always faces the camera, so the mark reads against the
-       hive's own spheres instead of looking like one more of them. */
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(radius * 1.8, radius * 2.15, 40),
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 0.85,
-        side: THREE.DoubleSide,
-        depthTest: false,
-        depthWrite: false,
-        toneMapped: false,
-      }),
-    );
-    ring.renderOrder = 10;
-    ring.userData.ownGeometry = true;
-    marker.add(ring);
-
-    marker.userData.halo = halo;
-    marker.userData.ring = ring;
-    return marker;
-  }
-
-  /** Drop the previous card's meshes; the record's own geometry is never owned. */
-  function clearJointMini() {
-    for (const child of mini.group.children) {
-      child.traverse((node) => {
-        if (node.userData.ownGeometry) node.geometry?.dispose();
-        node.material?.dispose();
-      });
-    }
-    mini.group.clear();
-    mini.markers = [];
-  }
+  const jointMini = createJointMinimap({
+    canvas: ui.jointMiniCanvas,
+    card: ui.jointMini,
+    nameEl: ui.jointMiniName,
+  });
 
   function showJointMini(joint) {
-    if (!joint) return;
-    initJointMini();
-
-    clearJointMini();
-    mini.group.rotation.set(0, 0, 0);
-
-    /* The copy is what the corner shows, so the record's own mesh stays
-       untouched for the modules that come next. */
-    const geometry = joint.copy ? joint.copy.geometry : joint.geometry;
-    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
-    const bounds = geometry.boundingSphere;
-    const radius = Math.max(1e-3, bounds.radius);
-    const centered = bounds.center.clone().negate();
-
-    /* The saved mesh itself — same geometry, same vertex colours, so this is the
-       locked chunk scaled down rather than a stand-in. */
-    const body = new THREE.Mesh(
-      geometry,
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.4,
-        metalness: 0.14,
-        emissive: new THREE.Color(0x0a1630),
-      }),
-    );
-    body.position.copy(centered);
-    mini.group.add(body);
-
-    const shell = glowShell(geometry, radius * 0.014);
-    paintGradient(shell, joint.entry, joint.heart);
-
-    mini.glow = new THREE.Mesh(
-      shell,
-      new THREE.MeshBasicMaterial({
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.32,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      }),
-    );
-    mini.glow.position.copy(centered);
-    mini.glow.userData.ownGeometry = true;
-    mini.glow.renderOrder = 2;
-    mini.group.add(mini.glow);
-
-    /* The connecting path: a bright blue → red cable through the route's own
-       children, from the picked entrance to the heart of the hive. */
-    const route =
-      joint.route && joint.route.length > 1 ? joint.route : [joint.entry, joint.heart];
-    const curve = new THREE.CatmullRomCurve3(
-      route.map((node) => new THREE.Vector3(node.x, node.y, node.z).add(centered)),
-      false,
-      'catmullrom',
-      0.35,
-    );
-
-    const threadGeometry = new THREE.TubeGeometry(
-      curve,
-      Math.max(48, route.length * 18),
-      radius * 0.032,
-      8,
-      false,
-    );
-    paintGradient(threadGeometry, joint.entry, joint.heart);
-
-    const thread = new THREE.Mesh(
-      threadGeometry,
-      new THREE.MeshBasicMaterial({
-        vertexColors: true,
-        toneMapped: false,
-        depthTest: false,
-        depthWrite: false,
-      }),
-    );
-    thread.renderOrder = 9;
-    thread.userData.ownGeometry = true;
-    mini.group.add(thread);
-
-    /* Mark the picked entrance and the heart, at the ends of that cable. */
-    [
-      { at: joint.entry, color: 0x4f9dff },
-      { at: joint.heart, color: 0xff4a38 },
-    ].forEach(({ at, color }) => {
-      const marker = miniMarker(color, radius * 0.085);
-      marker.position.set(at.x, at.y, at.z).add(centered);
-      mini.group.add(marker);
-      mini.markers.push(marker);
-    });
-
-    const half = THREE.MathUtils.degToRad(mini.camera.fov) / 2;
-    const distance = (radius / Math.sin(half)) * 1.18;
-    mini.camera.near = Math.max(0.1, radius * 0.02);
-    mini.camera.far = radius * 12;
-    mini.camera.position
-      .set(0.34, 0.42, 0.84)
-      .normalize()
-      .multiplyScalar(distance);
-    mini.camera.lookAt(0, 0, 0);
-    mini.camera.updateProjectionMatrix();
-
-    ui.jointMiniName.textContent = joint.hive;
-    ui.jointMini.hidden = false;
-    mini.visible = true;
-    document.body.classList.add('joint-preview-open');
-    resizeJointMini();
+    jointMini?.show(joint);
   }
 
   function hideJointMini() {
-    if (!mini.visible) return;
-    mini.visible = false;
-    mini.hover = false;
-    ui.jointMini.hidden = true;
-    document.body.classList.remove('joint-preview-open');
+    jointMini?.hide();
   }
 
   function resizeJointMini() {
-    if (!mini.renderer) return;
-    const w = ui.jointMiniCanvas.clientWidth || 178;
-    const h = ui.jointMiniCanvas.clientHeight || w;
-    mini.renderer.setSize(w, h, false);
-    mini.camera.aspect = w / h;
-    mini.camera.updateProjectionMatrix();
+    jointMini?.resize();
   }
 
   function renderJointMini(now, dt) {
-    if (!mini.visible || !mini.renderer || !mini.glow) return;
-
-    mini.group.rotation.y += (mini.hover ? 0.95 : 0.5) * dt;
-
-    const breathe = Math.sin(now * 0.0021);
-    mini.glow.material.opacity = (mini.hover ? 0.58 : 0.32) + breathe * (mini.hover ? 0.16 : 0.09);
-    mini.glow.scale.setScalar(1 + breathe * 0.006);
-
-    mini.group.updateMatrixWorld(true);
-    mini.markers.forEach((marker, i) => {
-      const pulse = Math.sin(now * 0.0032 + i * 2.2);
-      marker.scale.setScalar(1 + pulse * 0.14);
-      marker.userData.halo.material.opacity =
-        (mini.hover ? 0.4 : 0.22) + pulse * 0.08;
-      marker.userData.ring.lookAt(mini.camera.position);
-    });
-
-    mini.renderer.render(mini.scene, mini.camera);
+    jointMini?.update(now, dt);
   }
 
   /* ---------------------------------------------------------------- *
@@ -1524,6 +1245,8 @@ export function createDungeonShipSelectionScreen({
       entryPoint: currentJoint ? { ...currentJoint.entry } : null,
       savedMesh: currentJoint?.mesh ?? null,
       savedMeshCopy: currentJoint?.copy ?? null,
+      heart: currentJoint ? { ...currentJoint.heart } : null,
+      route: currentJoint ? currentJoint.route.map((node) => ({ ...node })) : [],
       childCenters: currentJoint?.children ?? [],
       grandchildCenters: currentJoint?.grandchildren ?? [],
       shipName: shipSpec?.name ?? null,
@@ -1764,8 +1487,6 @@ export function createDungeonShipSelectionScreen({
     applyDev();
   });
 
-  ui.jointMini.addEventListener('pointerenter', () => { mini.hover = true; });
-  ui.jointMini.addEventListener('pointerleave', () => { mini.hover = false; });
   ui.continueBtn.addEventListener('click', continueExplore);
   ui.lockBtn.addEventListener('click', enterYard);
   ui.yardBack.addEventListener('click', leaveYard);

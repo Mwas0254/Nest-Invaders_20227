@@ -966,78 +966,9 @@ body.joint-preview-open .dev-console {
   color: #5f7590;
 }
 
-/* ---------- flight HUD: saved-mesh minimap ---------- */
-
-.minimap {
-  position: fixed;
-  right: 22px;
-  bottom: 22px;
-  width: 196px;
-  padding: 9px 9px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  z-index: 11;
-  border: 1px solid rgba(120, 170, 230, 0.2);
-  border-radius: 12px;
-  background: linear-gradient(160deg, rgba(18, 32, 56, 0.82), rgba(8, 12, 20, 0.9));
-  backdrop-filter: blur(14px) saturate(1.2);
-  -webkit-backdrop-filter: blur(14px) saturate(1.2);
-  box-shadow:
-    0 0 22px rgba(60, 110, 255, 0.14),
-    0 22px 44px -18px rgba(0, 0, 0, 0.9),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  user-select: none;
-  pointer-events: none;
-  animation: jointIn 380ms cubic-bezier(0.2, 0.9, 0.3, 1);
-}
-
-.minimap[hidden] { display: none; }
-
-.minimap canvas {
-  display: block;
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  border-radius: 8px;
-  background:
-    radial-gradient(circle at 50% 46%, rgba(40, 92, 128, 0.28), rgba(4, 7, 12, 0.5) 70%);
-}
-
-.minimap-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 0 2px 1px;
-}
-
-.minimap-kicker {
-  font: 600 8px/1 ui-monospace, "SF Mono", Menlo, monospace;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: #6fe6c8;
-}
-
-.minimap-name {
-  font: 500 10.5px/1.2 ui-monospace, "SF Mono", Menlo, monospace;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: #cfeee6;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* The corner minimap owns the bottom right in flight; the console steps up. */
-body.minimap-open .dev-console {
-  bottom: 258px;
-  transition: bottom 260ms ease;
-}
-
 @media (max-width: 620px) {
   .joint-preview { right: 12px; bottom: 12px; width: 164px; }
   body.joint-preview-open .dev-console { bottom: 216px; }
-  .minimap { right: 12px; bottom: 12px; width: 148px; }
-  body.minimap-open .dev-console { bottom: 206px; }
   .load-panel { top: 12px; left: 12px; right: 12px; width: auto; }
 }
 
@@ -1373,11 +1304,41 @@ body.minimap-open .dev-console {
   color: #f2fffd;
   text-shadow: 0 0 10px rgba(160, 245, 255, 0.4);
 }
+.cargo-subkicker { margin-top: 12px; }
+.cargo-debris {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 9px 2px 0;
+  border-top: 1px solid rgba(143, 245, 240, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 130px;
+  overflow-y: auto;
+}
+.cargo-debris li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font: 600 10px/1.2 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #a9dbe0;
+}
+.cargo-debris li span:last-child {
+  flex: none;
+  color: #8ff5f0;
+  font-size: 8.5px;
+}
+.cargo-debris li.is-empty { color: #6f9aa1; }
 
 /* In the level the rough HUD takes over from the hint; the dev console stays
    on top of the HUD so its ship speed slider works while flying in the level. */
 body.in-level .hint { display: none; }
 body.in-level .dev-console { z-index: 20; }
+/* The saved-route minimap stays in the corner over the in-level HUD. */
+body.in-level .joint-preview { z-index: 13; }
 
 /* Floating debris info cards: one per detected debris inside radar range. */
 .debris-cards {

@@ -160,11 +160,15 @@
     </div>
   </aside>
 
-  <aside class="minimap" id="flightMinimap" aria-label="Saved mesh minimap" hidden>
+  <aside class="joint-preview" id="flightMinimap" aria-label="Saved joint mesh" hidden>
     <canvas id="minimapCanvas"></canvas>
-    <div class="minimap-meta">
-      <span class="minimap-kicker">minimap</span>
-      <span class="minimap-name" id="minimapName">—</span>
+    <div class="joint-preview-meta">
+      <span class="joint-preview-kicker">joint saved</span>
+      <span class="joint-preview-name" id="minimapName">—</span>
+      <span class="joint-preview-legend">
+        <i class="joint-dot entry"></i>entry
+        <i class="joint-dot heart"></i>heart
+      </span>
     </div>
   </aside>
 
@@ -277,6 +281,8 @@
         <div><dt>loot</dt><dd id="cargoLoot">—</dd></div>
       </dl>
       <ul class="cargo-ammo" id="cargoAmmoList"></ul>
+      <p class="cargo-kicker cargo-subkicker">mined debris</p>
+      <ul class="cargo-debris" id="cargoDebrisList"></ul>
     </section>
 
     <button class="hud-fire" id="hudFireBtn" type="button" title="Fire turrets">Fire</button>

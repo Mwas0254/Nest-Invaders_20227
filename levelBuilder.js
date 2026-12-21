@@ -126,13 +126,14 @@ const DEBRIS_SIZE_BY_TYPE = {
    intact ship or intact hull is left. */
 const FLOCK_GOOD_HEALTH = 70;
 
-/* Enemy flocks: 3 flocks, each exactly 20 mines + 15 drones + 5 soldiers.
-   Three soldiers stay between the debris and the mines; two orbit farther out. */
+/* Enemy flocks: 3 flocks, each exactly 10 mines + 7 drones + 3 soldiers
+   (half the earlier 120 total, now 60). Two soldiers stay between the debris
+   and the mines; one orbits farther out. */
 const ENEMY_FLOCK_COUNT = 3;
-const FLOCK_MINES = 20;
-const FLOCK_DRONES = 15;
-const FLOCK_INNER_SOLDIERS = 3;
-const FLOCK_OUTER_SOLDIERS = 2;
+const FLOCK_MINES = 10;
+const FLOCK_DRONES = 7;
+const FLOCK_INNER_SOLDIERS = 2;
+const FLOCK_OUTER_SOLDIERS = 1;
 const FLOCK_MINE_RADIUS = 100;
 const FLOCK_OUTER_SOLDIER_RADIUS = 120;
 const ENEMY_COUNT = ENEMY_FLOCK_COUNT
@@ -146,7 +147,7 @@ const RADAR_RANGE_SHIP_LENGTHS = 1.5;
 
 /* Weapons. Ammo sits in the cargo hold and feeds the HUD. */
 const WEAPON_ORDER = ['pulse', 'missile', 'heavy', 'miner'];
-const WEAPON_AMMO_INITIAL = { pulse: 500, missile: 100, heavy: 10, miner: 25 };
+const WEAPON_AMMO_INITIAL = { pulse: 500, missile: 100, heavy: 10, miner: Infinity };
 /* Emissive glow colour per weapon. */
 const WEAPON_BULLET_COLORS = {
   pulse: 0x4da6ff,
@@ -158,8 +159,8 @@ const WEAPON_BULLET_COLORS = {
 const WEAPON_FIRE_INTERVALS = { pulse: 2.4, missile: 3, heavy: 30, miner: 0.5 };
 const BULLET_LIFE = 0.6;            // s a shot beam stays visible
 const FIRE_INTERVAL_FALLBACK = 0.5; // s between rounds for an unknown weapon
-const MINER_DAMAGE = 10;            // debris health removed per miner ray
-const MINER_RAY_LIFE = 0.35;        // s the green mining beam stays visible
+const MINER_DAMAGE = 10;            // debris health removed per 0.5 s of miner beam
+const MINER_AMMO_INTERVAL = 0.5;    // s of miner beam per ammo round
 
 /* Shield: 100% health, 10% lost per mine explosion, refills after 10 s calm. */
 const SHIELD_HEALTH_MAX = 100;
@@ -342,8 +343,10 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     /* Ship keeps this distance (the max zoom-in distance) off every wall. */
     shipClearance: 0,
     wallSkin: 0,
-    /* The core model at the centre of the spawn cavern. */
+    /* Core models: one at the centre of every child cavern and of the spawn
+       cavern. `core` is the spawn cavern's core. */
     core: null,
+    cores: [],
     coreRadius: 0,
     /* Emissive core materials, pulsed around their base intensity. */
     coreGlow: [],
@@ -360,7 +363,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     shipLength: 0,
     shipHalf: new THREE.Vector3(1, 1, 1),
     shipCargoCapacity: null,
-    cargo: { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0 },
+    cargo: { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0, debris: [] },
     turrets: [],
     shieldMaterials: [],
     weaponIndex: 0,
@@ -374,6 +377,10 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     explosions: [],
     firing: false,
     fireCooldown: 0,
+    minerBeam: null,
+    minerTargetId: null,
+    minerAmmoTimer: 0,
+    minerLocked: false,
     shieldFlash: 0,
     radar,
     caveChildren: [],
@@ -521,19 +528,26 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.aimTarget = null;
     level.firing = false;
     level.fireCooldown = 0;
+    resetMiner();
     level.shieldFlash = 0;
-    level.cargo = { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0 };
-    level.core?.removeFromParent();
-    level.core?.traverse((node) => {
-      node.geometry?.dispose?.();
-      const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
-      for (const mat of mats) {
-        for (const value of Object.values(mat)) {
-          if (value && value.isTexture) value.dispose();
+    level.cargo = { capacity: 0, ammo: { pulse: 0, missile: 0, heavy: 0, miner: 0 }, loot: 0, debris: [] };
+    const coreGroups = level.cores.length
+      ? level.cores.map((core) => core.group)
+      : (level.core ? [level.core] : []);
+    for (const core of coreGroups) {
+      core.removeFromParent();
+      core.traverse((node) => {
+        node.geometry?.dispose?.();
+        const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
+        for (const mat of mats) {
+          for (const value of Object.values(mat)) {
+            if (value && value.isTexture) value.dispose();
+          }
+          mat.dispose?.();
         }
-        mat.dispose?.();
-      }
-    });
+      });
+    }
+    level.cores = [];
     level.core = null;
     level.caveChildren = [];
     level.grandchildCenters = [];
@@ -720,8 +734,9 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     buildChamberLinks();
     refreshLinkMarkers();
 
-    /* 4. Drop the core model at the very centre of the spawn cavern. */
-    await placeCore(spawn);
+    /* 4. Drop the core model at the very centre of the spawn cavern and of
+          every child cavern. Grandchild caverns stay without a core. */
+    await placeCores(spawn);
 
     /* 4b. Nine debris orbits around the core, filled from the ship models. */
     report(99, 'debris orbits');
@@ -773,58 +788,90 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   }
 
   /**
-   * Load the core model and put it at the centre of the cavern the ship
-   * spawned into. The core is never scaled with the level, so it is added to
-   * the scene directly, sized off the hull.
+   * Load the core model once and clone it into every child cavern, plus the
+   * cavern the ship spawned into. Grandchild caverns get no core. Cores are
+   * never scaled with the level, so they are added to the scene directly,
+   * sized off the hull.
    */
-  async function placeCore(spawn) {
+  async function placeCores(spawn) {
     if (!level.spawn) return;
-    const center = spawn?.center
-      ? levelRoot.localToWorld(spawn.center.clone())
-      : (spawn?.position?.clone() ?? new THREE.Vector3());
+    const targets = [];
+    const seenIndices = new Set();
+    level.caveChildren.forEach((child, index) => {
+      if (child.kind !== 'child') return;
+      seenIndices.add(index);
+      targets.push({
+        index,
+        center: levelRoot.localToWorld(new THREE.Vector3(child.x, child.y, child.z)),
+        spawn: Boolean(spawn && spawn.caveIndex === index),
+      });
+    });
+    /* Always keep a core in the spawn cavern, even when it is not a child. */
+    if (spawn && !seenIndices.has(spawn.caveIndex)) {
+      const spawnCenter = spawn.center
+        ? levelRoot.localToWorld(spawn.center.clone())
+        : (spawn.position?.clone() ?? new THREE.Vector3());
+      targets.push({ index: spawn.caveIndex ?? -1, center: spawnCenter, spawn: true });
+    }
+    if (!targets.length) return;
+
     try {
       const gltf = await new Promise((resolve, reject) => {
         new GLTFLoader().load(CORE_MODEL_FILE, resolve, undefined, reject);
       });
-      const model = gltf.scene;
-      model.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(model);
+      const source = gltf.scene;
+      source.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(source);
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z);
       if (!(maxDim > 0)) return;
       const scale =
         ((level.hullRadius * CORE_DIAMETER_HULL_RADII) / maxDim) * CORE_MODEL_SCALE;
       const mid = box.getCenter(new THREE.Vector3());
-
-      /* Recentre on the model's own bounds so its middle sits on the centre. */
-      model.scale.setScalar(scale);
-      model.position.copy(mid).multiplyScalar(-scale);
-
-      const core = new THREE.Group();
-      core.name = 'dungeon-core';
-      core.add(model);
-      core.position.copy(center);
-      scene.add(core);
-      level.core = core;
       /* Half the core's largest side: the radius enemies keep clear of. */
-      level.coreRadius = (maxDim * scale) / 2;
+      const coreRadius = (maxDim * scale) / 2;
 
-      /* Collect the glowing (emissive) materials so they can pulse. */
-      const seen = new Set();
-      model.traverse((node) => {
-        const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
-        for (const mat of mats) {
-          if (seen.has(mat) || !mat.emissive) continue;
-          const lit = mat.emissive.r + mat.emissive.g + mat.emissive.b > 0 || Boolean(mat.emissiveMap);
-          if (!lit) continue;
-          seen.add(mat);
-          level.coreGlow.push({
-            material: mat,
-            base: mat.emissiveIntensity ?? 1,
-            phase: level.coreGlow.length * 1.3,
-          });
+      for (const target of targets) {
+        const model = source.clone(true);
+        model.traverse((node) => {
+          if (!node.material) return;
+          node.material = Array.isArray(node.material)
+            ? node.material.map((mat) => mat.clone())
+            : node.material.clone();
+        });
+
+        /* Recentre on the model's own bounds so its middle sits on the centre. */
+        model.scale.setScalar(scale);
+        model.position.copy(mid).multiplyScalar(-scale);
+
+        const core = new THREE.Group();
+        core.name = 'dungeon-core';
+        core.add(model);
+        core.position.copy(target.center);
+        scene.add(core);
+        level.cores.push({ group: core, radius: coreRadius, caveIndex: target.index });
+        if (target.spawn) {
+          level.core = core;
+          level.coreRadius = coreRadius;
         }
-      });
+
+        /* Collect the glowing (emissive) materials so they can pulse. */
+        const seen = new Set();
+        model.traverse((node) => {
+          const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
+          for (const mat of mats) {
+            if (seen.has(mat) || !mat.emissive) continue;
+            const lit = mat.emissive.r + mat.emissive.g + mat.emissive.b > 0 || Boolean(mat.emissiveMap);
+            if (!lit) continue;
+            seen.add(mat);
+            level.coreGlow.push({
+              material: mat,
+              base: mat.emissiveIntensity ?? 1,
+              phase: level.coreGlow.length * 1.3,
+            });
+          }
+        });
+      }
     } catch (err) {
       console.warn('[level builder] core model failed to load', err);
     }
@@ -1644,8 +1691,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
    * Build the enemy flocks. Each of 3 flocks is anchored to a different debris
    * mesh: fully intact assembled ships first, then complete ship hulls, and
    * only rarely (when neither is left) a single good-health debris piece.
-   * 20 mines orbit at 100 m, 15 drones and 3 soldiers orbit inside that radius
-   * (between the debris and the mines), and 2 soldiers orbit at 120 m. Every
+   * 10 mines orbit at 100 m, 7 drones and 2 soldiers orbit inside that radius
+   * (between the debris and the mines), and 1 soldier orbits at 120 m. Every
    * enemy keeps its distance from the anchor, so each flock travels with its
    * debris mesh around the core. A few drones per flock stream to the core and
    * back.
@@ -2162,6 +2209,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       capacity: Number.isFinite(level.shipCargoCapacity) ? level.shipCargoCapacity : 100,
       ammo: { ...WEAPON_AMMO_INITIAL },
       loot: 0,
+      debris: [],
     };
 
     /* Shield model around the hull (3dmodels/shield.glb). Invisible after a
@@ -2623,9 +2671,18 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     debris.health = Math.max(0, debris.health - amount);
     if (debris.card) {
       const healthEl = debris.card.querySelector('.debris-card-health');
-      if (healthEl) healthEl.textContent = `health ${debris.health}%`;
+      if (healthEl) healthEl.textContent = `health ${Math.ceil(debris.health)}%`;
     }
     if (debris.health > 0) return;
+    /* Record the mined debris in the cargo hold. */
+    if (level.cargo && Array.isArray(level.cargo.debris)) {
+      level.cargo.debris.push({
+        id: debris.id,
+        type: debris.type,
+        label: debris.label,
+        name: debris.shipName ?? debris.label,
+      });
+    }
     spawnDebrisExplosion(debris.group.position.clone(), debris.reach);
     debris.card?.remove();
     debris.card = null;
@@ -2635,22 +2692,100 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     for (const mat of debris.materials) mat.dispose?.();
   }
 
-  /** The miner: a green ray that only works on debris under the crosshair. */
-  function fireMiner() {
+  /** Point a beam mesh from `start` to `end`. */
+  function placeBeam(beam, start, end) {
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const length = Math.max(0.001, dir.length());
+    beam.position.copy(start).addScaledVector(dir, 0.5);
+    beam.quaternion.setFromUnitVectors(Y_AXIS, dir.normalize());
+    beam.scale.set(1, length, 1);
+  }
+
+  /** Remove the live miner beam mesh only; keep the target lock. */
+  function clearMinerBeam() {
+    const beam = level.minerBeam;
+    if (!beam) return;
+    beam.removeFromParent();
+    beam.geometry.dispose();
+    beam.material.dispose();
+    level.minerBeam = null;
+  }
+
+  /** End the miner beam and clear its target lock (player released fire). */
+  function resetMiner() {
+    clearMinerBeam();
+    level.minerTargetId = null;
+    level.minerAmmoTimer = 0;
+    level.minerLocked = false;
+  }
+
+  /** The miner: one continuous green beam on debris under the crosshair while
+      fire is held. It stops when fire is released, the debris is destroyed,
+      or the ammo runs out. */
+  function updateMiner(dt) {
     const ammo = level.cargo.ammo;
-    if ((ammo.miner ?? 0) <= 0) return;
-    const target = level.aimTarget;
-    if (!target || target.kind !== 'debris') return;
-    const debris = level.debris.find((d) => d.id === target.id);
-    if (!debris || debris.health <= 0) return;
+    if (level.minerLocked || (ammo.miner ?? 0) <= 0) {
+      clearMinerBeam();
+      return;
+    }
+    let debris = null;
+    if (level.minerTargetId != null) {
+      debris = level.debris.find((d) => d.id === level.minerTargetId) ?? null;
+      if (!debris || debris.health <= 0) {
+        level.minerTargetId = null;
+        level.minerLocked = true;
+        clearMinerBeam();
+        return;
+      }
+    } else {
+      const target = level.aimTarget;
+      if (!target || target.kind !== 'debris') {
+        clearMinerBeam();
+        return;
+      }
+      debris = level.debris.find((d) => d.id === target.id) ?? null;
+      if (!debris || debris.health <= 0) {
+        clearMinerBeam();
+        return;
+      }
+      level.minerTargetId = debris.id;
+      level.minerAmmoTimer = MINER_AMMO_INTERVAL;
+    }
+
     const start = turretMuzzle();
-    if (!start) return;
-    ammo.miner -= 1;
+    if (!start) {
+      clearMinerBeam();
+      return;
+    }
     const end = debris.group.position.clone();
-    const radius = Math.max(0.18, level.hullRadius * 0.018);
-    const beam = spawnBeam(start, end, WEAPON_BULLET_COLORS.miner, radius);
-    level.bullets.push({ beam, start, end, age: 0, life: MINER_RAY_LIFE, hit: true, weapon: 'miner' });
-    damageDebris(debris, MINER_DAMAGE);
+    if (!level.minerBeam) {
+      const radius = Math.max(0.18, level.hullRadius * 0.018);
+      level.minerBeam = spawnBeam(start, end, WEAPON_BULLET_COLORS.miner, radius);
+    } else {
+      placeBeam(level.minerBeam, start, end);
+    }
+
+    /* Spend one ammo round per 0.5 s of beam (miner ammo is endless). */
+    if (Number.isFinite(ammo.miner)) {
+      level.minerAmmoTimer -= dt;
+      while (level.minerAmmoTimer <= 0) {
+        ammo.miner = Math.max(0, (ammo.miner ?? 0) - 1);
+        level.minerAmmoTimer += MINER_AMMO_INTERVAL;
+        if (ammo.miner <= 0) {
+          level.minerLocked = true;
+          clearMinerBeam();
+          return;
+        }
+      }
+    }
+
+    /* Damage flows while the beam stays on the debris. */
+    damageDebris(debris, MINER_DAMAGE * (dt / MINER_AMMO_INTERVAL));
+    if (debris.health <= 0) {
+      level.minerTargetId = null;
+      level.minerLocked = true;
+      clearMinerBeam();
+    }
   }
 
   /** Muzzle point of one random turret (the hull centre if there are none). */
@@ -2664,8 +2799,6 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
 
   /** A glowing narrow beam from `start` to `end` in the given colour. */
   function spawnBeam(start, end, color, radius) {
-    const dir = new THREE.Vector3().subVectors(end, start);
-    const length = Math.max(0.001, dir.length());
     const geometry = new THREE.CylinderGeometry(radius, radius, 1, 8, 1, true);
     const material = new THREE.MeshBasicMaterial({
       color,
@@ -2678,9 +2811,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       fog: false,
     });
     const beam = new THREE.Mesh(geometry, material);
-    beam.position.copy(start).addScaledVector(dir, 0.5);
-    beam.quaternion.setFromUnitVectors(Y_AXIS, dir.normalize());
-    beam.scale.set(1, length, 1);
+    placeBeam(beam, start, end);
     beam.frustumCulled = false;
     beam.renderOrder = 5;
     scene.add(beam);
@@ -2694,10 +2825,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
 
   function fireTurrets() {
     const weapon = getWeapon();
-    if (weapon === 'miner') {
-      fireMiner();
-      return;
-    }
+    if (weapon === 'miner') return; // continuous beam is handled by updateMiner()
     const ammo = level.cargo.ammo;
     if (!level.turrets.length || (ammo[weapon] ?? 0) <= 0) return;
     ammo[weapon] -= 1;
@@ -2777,6 +2905,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   function stopFiring() {
     level.firing = false;
     level.fireCooldown = 0;
+    resetMiner();
   }
 
   function updateShield(dt) {
@@ -2832,12 +2961,18 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     updateDebrisOrbits(dt);
     updateShield(dt);
 
-    /* Firing. */
-    if (level.firing) {
-      level.fireCooldown -= dt;
-      if (level.fireCooldown <= 0) {
-        fireTurrets();
-        level.fireCooldown = fireIntervalFor(getWeapon());
+    /* Firing. The miner holds one continuous beam; other weapons fire on cadence. */
+    if (getWeapon() === 'miner') {
+      if (level.firing) updateMiner(dt);
+      else if (level.minerBeam || level.minerTargetId != null || level.minerLocked) resetMiner();
+    } else {
+      if (level.minerBeam || level.minerTargetId != null || level.minerLocked) resetMiner();
+      if (level.firing) {
+        level.fireCooldown -= dt;
+        if (level.fireCooldown <= 0) {
+          fireTurrets();
+          level.fireCooldown = fireIntervalFor(getWeapon());
+        }
       }
     }
     updateBullets(dt);
@@ -2884,6 +3019,11 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return pilot;
   }
 
+  /** The hull's current world position, or null before it spawns. */
+  function getPlayerPosition() {
+    return level.shipHitbox ? level.shipHitbox.getWorldPosition(new THREE.Vector3()) : null;
+  }
+
   /** The radar's live state: { active, elapsed, progress, radius, maxRadius }. */
   function getRadar() {
     return radar;
@@ -2906,6 +3046,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     dispose,
     getLevel,
     getPilot,
+    getPlayerPosition,
     getRadar,
     getEnemies,
     startFiring,
