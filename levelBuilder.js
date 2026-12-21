@@ -310,6 +310,19 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   const _radarOffset = new THREE.Vector3();
   const _aimDir = new THREE.Vector3();
   const _aimTo = new THREE.Vector3();
+  const _lockDir = new THREE.Vector3();
+  const _lockTo = new THREE.Vector3();
+  const _lockTargetPos = new THREE.Vector3();
+  const _lockCamPos = new THREE.Vector3();
+  const _lockUp = new THREE.Vector3();
+  const _lockQuat = new THREE.Quaternion();
+  const _easeCamPos = new THREE.Vector3();
+  const _easeCamDir = new THREE.Vector3();
+  const _easeCamQuat = new THREE.Quaternion();
+  const _easeLookMatrix = new THREE.Matrix4();
+
+  /* Target lock: seconds to ease the camera and hull back to orbit framing. */
+  const LOCK_EASE_SECONDS = 0.85;
 
   const radar = {
     active: false,
@@ -368,6 +381,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     shieldMaterials: [],
     weaponIndex: 0,
     aimTarget: null,
+    /* Target lock: { kind, id, cameraDistance, orbit } while F has locked a target. */
+    targetLock: null,
     shield: null,
     shieldRadius: 0,
     shieldHealth: 100,
@@ -397,6 +412,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
 
   /* The hull's pilot: built from the record, attached while the level is up. */
   let pilot = null;
+  /* Ease-out from the lock state: camera and hull blend back to the orbit pose. */
+  let lockEase = null;
   /* World centre of the spawn cavern, cached when enemies spawn. */
   let enemyCoreCenter = null;
   /* Normalised shield model, loaded with each level. */
@@ -464,6 +481,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
 
   /** Drop everything a previous build left behind. */
   function resetLevel() {
+    level.targetLock = null;
+    lockEase = null;
     if (pilot) {
       pilot.detach();
       pilot = null;
@@ -1609,6 +1628,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     const destCave = level.caves[caveIndex];
     const destChild = level.caveChildren[caveIndex];
     if (!hitbox || !destCave || !destChild) return;
+    clearTargetLock(true);
 
     levelRoot.updateMatrixWorld(true);
     const fromChild = level.caveChildren[level.linkMarkers.chamberIndex];
@@ -2666,6 +2686,193 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return best;
   }
 
+  /* ---------------------------------------------------------------- *
+   *  Target lock (F)
+   * ---------------------------------------------------------------- */
+
+  /** The locked enemy or debris record, or null if it is gone. */
+  function lockedTargetEntity() {
+    const lock = level.targetLock;
+    if (!lock) return null;
+    if (lock.kind === 'enemy') {
+      return level.enemies.find((e) => e.id === lock.id && !e.dead) ?? null;
+    }
+    return level.debris.find((d) => d.id === lock.id) ?? null;
+  }
+
+  /** The locked target's world position, or null if it is gone. */
+  function lockTargetPosition(target = _lockTargetPos) {
+    const entity = lockedTargetEntity();
+    if (!entity) return null;
+    return target.copy(entity.group.position);
+  }
+
+  /** Closest enemy or debris whose body the centre crosshair ray enters. */
+  function findLockCandidate() {
+    if (!level.shipHitbox) return null;
+    camera.getWorldDirection(_lockDir);
+    const origin = camera.position;
+    let best = null;
+    let bestT = Infinity;
+
+    const consider = (kind, id, position, radius) => {
+      _lockTo.copy(position).sub(origin);
+      const centerDistSq = _lockTo.lengthSq();
+      const t = _lockTo.dot(_lockDir);
+      if (t <= 0) return;
+      const perpSq = centerDistSq - t * t;
+      if (perpSq > radius * radius) return;
+      const thc = Math.sqrt(Math.max(0, radius * radius - perpSq));
+      const tExit = t + thc;
+      if (tExit < 0) return;
+      const tEntry = t - thc;
+      const hitT = tEntry > 0 ? tEntry : 0;
+      if (hitT < bestT) {
+        bestT = hitT;
+        best = { kind, id };
+      }
+    };
+
+    for (const enemy of level.enemies) {
+      if (enemy.dead) continue;
+      consider('enemy', enemy.id, enemy.group.position, Math.max(enemy.bodyRadius, 0.5));
+    }
+    for (const debris of level.debris) {
+      consider('debris', debris.id, debris.group.position, Math.max(debris.reach, 0.5));
+    }
+    return best;
+  }
+
+  /** Remember the camera orbit pose and hull heading before a lock. */
+  function captureOrbitPose() {
+    const shipPos = level.shipHitbox.position;
+    return {
+      offset: camera.position.clone().sub(shipPos),
+      targetOffset: controls.target.clone().sub(shipPos),
+      shipQuat: level.shipHitbox.quaternion.clone(),
+    };
+  }
+
+  /**
+   * Turn the lock off. With `instant` false (the normal case) the camera and
+   * hull ease back to the orbit pose; `instant` snaps back for teleports.
+   */
+  function clearTargetLock(instant = false) {
+    if (!level.targetLock) return;
+    const lock = level.targetLock;
+    level.targetLock = null;
+    if (!pilot || !level.shipHitbox) {
+      lockEase = null;
+      return;
+    }
+    if (instant) {
+      lockEase = null;
+      controls.target.copy(level.shipHitbox.position);
+      controls.enabled = true;
+      controls.update();
+      return;
+    }
+    lockEase = {
+      elapsed: 0,
+      duration: LOCK_EASE_SECONDS,
+      orbit: lock.orbit,
+      fromShipQuat: level.shipHitbox.quaternion.clone(),
+      fromCamPos: camera.position.clone(),
+      fromCamQuat: camera.quaternion.clone(),
+    };
+    controls.enabled = false;
+    controls.target.copy(level.shipHitbox.position);
+  }
+
+  /**
+   * F toggles target lock. The first press locks the closest enemy or debris
+   * under the crosshair; the next press releases it and restores orbit mode.
+   */
+  function toggleTargetLock() {
+    if (level.targetLock) {
+      clearTargetLock();
+      return false;
+    }
+    const candidate = findLockCandidate();
+    if (!candidate || !level.shipHitbox || !pilot) return false;
+    const distance = camera.position.distanceTo(level.shipHitbox.position);
+    /* Keep the orbit pose from before the lock, even if an ease is running. */
+    const orbit = lockEase?.orbit ?? captureOrbitPose();
+    lockEase = null;
+    level.targetLock = {
+      ...candidate,
+      cameraDistance: Math.min(controls.maxDistance, Math.max(controls.minDistance, distance)),
+      orbit,
+    };
+    controls.enabled = false;
+    return true;
+  }
+
+  /** Ease the camera and hull from the locked pose back to the orbit pose. */
+  function updateLockEase(dt) {
+    if (!lockEase || !level.shipHitbox) return;
+    lockEase.elapsed += dt;
+    const t = Math.min(1, lockEase.elapsed / lockEase.duration);
+    const k = 1 - Math.pow(1 - t, 3);
+    const shipPos = level.shipHitbox.position;
+    const orbit = lockEase.orbit;
+
+    /* Hull turns back to the heading it had before the lock. */
+    level.shipHitbox.quaternion.slerpQuaternions(lockEase.fromShipQuat, orbit.shipQuat, k);
+
+    /* Camera glides back to the orbit position and target from before the lock. */
+    _easeCamPos.copy(shipPos).add(orbit.offset);
+    camera.position.lerpVectors(lockEase.fromCamPos, _easeCamPos, k);
+    controls.target.copy(shipPos).add(orbit.targetOffset);
+
+    _easeCamDir.subVectors(controls.target, camera.position);
+    if (_easeCamDir.lengthSq() > 1e-9) {
+      _easeLookMatrix.lookAt(camera.position, controls.target, _lockUp.set(0, 1, 0));
+      _easeCamQuat.setFromRotationMatrix(_easeLookMatrix);
+      camera.quaternion.slerpQuaternions(lockEase.fromCamQuat, _easeCamQuat, k);
+    }
+    clampCameraToWalls();
+
+    if (t >= 1) {
+      lockEase = null;
+      controls.enabled = true;
+      controls.update();
+    }
+  }
+
+  /** While locked: face the ship and camera at the target every frame. */
+  function updateTargetLock(dt) {
+    const lock = level.targetLock;
+    if (!lock || !level.shipHitbox) return;
+    const targetPos = lockTargetPosition();
+    if (!targetPos) {
+      clearTargetLock();
+      return;
+    }
+    const shipPos = level.shipHitbox.position;
+    const toTarget = _lockTo.subVectors(targetPos, shipPos);
+    if (toTarget.lengthSq() < 1e-6) return;
+    toTarget.normalize();
+
+    /* The hull always points its nose at the target. */
+    _lockQuat.setFromUnitVectors(pilot?.forwardAxis ?? level.shipForward, toTarget);
+    const turn = 1 - Math.exp(-10 * Math.min(dt, 0.05));
+    level.shipHitbox.quaternion.slerp(_lockQuat, turn);
+
+    /* The camera sits behind the hull on the ship → target line and looks at
+       the target, so the crosshair stays on it. */
+    const dist = lock.cameraDistance;
+    _lockUp.set(0, 1, 0);
+    _lockCamPos.copy(shipPos)
+      .addScaledVector(toTarget, -dist)
+      .addScaledVector(_lockUp, dist * 0.22);
+    controls.target.copy(shipPos);
+    const follow = 1 - Math.exp(-12 * Math.min(dt, 0.05));
+    camera.position.lerp(_lockCamPos, follow);
+    clampCameraToWalls();
+    camera.lookAt(targetPos);
+  }
+
   /** Lower one debris piece's health; explode it in green cubes at zero. */
   function damageDebris(debris, amount) {
     debris.health = Math.max(0, debris.health - amount);
@@ -2947,6 +3154,11 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     pilot?.update(dt);
     if (!pilot) controls.update();
 
+    /* Target lock overrides the ship heading and camera framing; after an
+       unlock, the ease glides both back to the normal orbit mode. */
+    updateTargetLock(dt);
+    updateLockEase(dt);
+
     /* What sits under the crosshair, for the crosshair state and the miner. */
     computeAimTarget();
 
@@ -3056,6 +3268,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     getWeapon,
     getWeaponIndex,
     getAimTarget: () => level.aimTarget,
+    getTargetLock: () => level.targetLock,
+    toggleTargetLock,
     getCargo: () => level.cargo,
     getShieldHealth: () => level.shieldHealth,
   };

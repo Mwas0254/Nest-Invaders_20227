@@ -1584,6 +1584,65 @@ body.in-level .joint-preview { z-index: 13; }
   transform: translate(-50%, -50%) scale(1.35);
   filter: drop-shadow(0 0 6px rgba(255, 0, 0, 0.65));
 }
+/* Target lock: a pulsing ring around the crosshair, coloured like the
+   crosshair: red for enemies, green for debris. */
+.hud-cross.is-locked::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border: 2px solid rgba(255, 201, 84, 0.95);
+  border-radius: 50%;
+  box-shadow: 0 0 8px rgba(255, 201, 84, 0.75);
+  animation: target-lock-pulse 0.9s ease-in-out infinite;
+}
+.hud-cross.is-lock-enemy::after {
+  border-color: rgba(255, 77, 77, 0.95);
+  box-shadow: 0 0 8px rgba(255, 70, 70, 0.8);
+}
+.hud-cross.is-lock-debris::after {
+  border-color: rgba(57, 255, 143, 0.95);
+  box-shadow: 0 0 8px rgba(57, 255, 143, 0.8);
+}
+@keyframes target-lock-pulse {
+  0%, 100% { transform: scale(0.92); opacity: 0.65; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+
+/* Key hint next to the crosshair: F locks on, F again unlocks. */
+.hud-lock-hint {
+  position: absolute;
+  left: calc(50% + clamp(26px, 3.2vw, 52px));
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 8px;
+  transform: translateY(-50%);
+  border: 1px solid rgba(143, 245, 240, 0.4);
+  border-radius: 8px;
+  background: rgba(4, 18, 28, 0.6);
+  color: #bfe9f2;
+  font: 700 clamp(9px, 0.8vw, 12px)/1 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s ease, color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.hud-lock-hint.is-visible {
+  opacity: 1;
+  visibility: visible;
+}
+.hud-lock-hint .hud-key {
+  margin-left: 0;
+}
+.hud-lock-hint.is-locked {
+  color: #ffe3a1;
+  border-color: rgba(255, 201, 84, 0.75);
+  background: rgba(48, 34, 6, 0.65);
+}
 
 
 

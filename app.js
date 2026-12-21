@@ -100,6 +100,8 @@ const ui = {
   shieldValue: document.getElementById('hudShieldValue'),
   shieldBar: document.getElementById('hudShieldBar'),
   crosshair: document.getElementById('hudCrosshair'),
+  lockHint: document.getElementById('hudLockHint'),
+  lockHintLabel: document.getElementById('hudLockHintLabel'),
   ammoPulse: document.getElementById('hudAmmoPulse'),
   ammoMissile: document.getElementById('hudAmmoMissile'),
   ammoHeavy: document.getElementById('hudAmmoHeavy'),
@@ -177,10 +179,23 @@ function updateAmmoHud() {
 function updateCrosshairState() {
   const crosshair = ui.crosshair;
   if (!crosshair) return;
-  crosshair.classList.remove('is-enemy', 'is-debris');
+  crosshair.classList.remove('is-enemy', 'is-debris', 'is-lock-enemy', 'is-lock-debris');
   const aim = levelBuilder.getAimTarget?.();
   if (aim?.kind === 'enemy') crosshair.classList.add('is-enemy');
   else if (aim?.kind === 'debris') crosshair.classList.add('is-debris');
+  const lock = levelBuilder.getTargetLock?.();
+  const locked = Boolean(lock);
+  crosshair.classList.toggle('is-locked', locked);
+  if (locked) {
+    crosshair.classList.add(lock.kind === 'enemy' ? 'is-lock-enemy' : 'is-lock-debris');
+  }
+  /* The hint shows only while the crosshair is on an enemy or debris. */
+  const onTarget = aim?.kind === 'enemy' || aim?.kind === 'debris';
+  if (ui.lockHint) {
+    ui.lockHint.classList.toggle('is-visible', locked || onTarget);
+    ui.lockHint.classList.toggle('is-locked', locked);
+    if (ui.lockHintLabel) ui.lockHintLabel.textContent = locked ? 'unlock' : 'lock on';
+  }
 }
 
 /** Paint the floating cargo bay / hold panel from the level's cargo record. */
@@ -747,7 +762,7 @@ async function enterLevel() {
     levelBuilder.resize();
     levelBuilder.render();
     ui.levelFade.classList.remove('is-on');
-    ui.hint.textContent = 'W A S D thrust · hold space boost · right click fire · wheel changes weapon · drag to orbit';
+    ui.hint.textContent = 'W A S D thrust · hold space boost · right click fire · wheel changes weapon · F lock target · drag to orbit';
     labelRenderer.domElement.style.display = 'none';
     document.body.classList.add('in-level');
     if (ui.levelHud) ui.levelHud.hidden = false;
@@ -757,6 +772,7 @@ async function enterLevel() {
     updateAmmoHud();
     if (ui.cargoMenu) ui.cargoMenu.hidden = true;
     ui.cargoBtn?.setAttribute('aria-pressed', 'false');
+    updateCrosshairState();
     radarDisplay?.resize();
     radarDisplay?.update(0, levelBuilder.getRadar());
     minimap?.resize();
@@ -849,6 +865,17 @@ window.addEventListener('keydown', (event) => {
   if (stage !== 'level' || event.key !== 'Escape') return;
   event.preventDefault();
   setPaused(!paused);
+});
+
+/* F toggles target lock on the closest enemy or debris under the crosshair. */
+window.addEventListener('keydown', (event) => {
+  if (stage !== 'level' || paused || event.repeat) return;
+  if (String(event.key || '').toLowerCase() !== 'f') return;
+  const tag = event.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  event.preventDefault();
+  levelBuilder.toggleTargetLock?.();
+  updateCrosshairState();
 });
 
 /* ------------------------------------------------------------------ *
