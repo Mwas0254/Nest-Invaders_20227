@@ -685,7 +685,25 @@ html, body {
 .btn[hidden] { display: none; }
 
 @media (max-width: 620px) {
-  .dock { top: 12px; left: 12px; right: 12px; width: auto; }
+  .dock {
+    top: 12px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: 360px;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .hint { display: none; }
+}
+
+@media (max-height: 560px) {
+  .dock { gap: 6px; overflow-y: auto; max-height: calc(100dvh - 20px); overscroll-behavior: contain; }
+  .panel { padding: 11px 13px 10px; }
+  .panel-sub { display: none; }
+  .stats { margin-bottom: 10px; padding: 8px 10px; gap: 6px; }
+  .switch { margin-top: 6px; padding: 5px 2px; }
   .hint { display: none; }
 }
 
@@ -972,6 +990,23 @@ body.joint-preview-open .dev-console {
   .load-panel { top: 12px; left: 12px; right: 12px; width: auto; }
 }
 
+/* Flight stage Start button: same role as Enter, shown only while in flight. */
+.flight-start {
+  position: fixed;
+  left: 50%;
+  bottom: calc(clamp(38px, 6vh, 64px) + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: min(260px, 80vw);
+  padding: 14px 18px;
+  z-index: 14;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: auto;
+}
+.flight-start[hidden] { display: none; }
+.flight-start:active { transform: translateX(-50%) translateY(1px); }
+
 /* ---------- rough in-game HUD placeholders (level stage) ---------- */
 
 .level-hud {
@@ -1237,6 +1272,9 @@ body.joint-preview-open .dev-console {
   top: calc(37% + clamp(42px, 5vh, 56px));
   right: clamp(10px, 2vw, 34px);
   width: min(244px, 72vw);
+  max-height: calc(100dvh - 37% - 74px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px 14px 12px;
   border: 2px solid rgba(143, 245, 240, 0.7);
   border-radius: 16px;
@@ -1646,4 +1684,66 @@ body.in-level .joint-preview { z-index: 13; }
 }
 @media (pointer: coarse) {
   .hud-boost { display: inline-block; }
+
+  /* Touch screens: keep tap targets large enough for a finger. */
+  .btn,
+  .action-btn,
+  .back-btn,
+  .dev-power,
+  .dev-lock,
+  .hud-esc,
+  .hud-cargo,
+  .hud-fire,
+  .hud-boost,
+  .flight-start {
+    min-height: 44px;
+  }
+  .back-btn { min-width: 44px; }
+  .dev-power { min-height: 0; }
+  .switch { min-height: 44px; }
+  button,
+  .btn,
+  .action-btn,
+  .back-btn {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Phone-sized and short landscape screens: shrink the in-game HUD. */
+@media (max-width: 480px), (max-height: 480px) {
+  .hud-vitals { width: clamp(150px, 46vw, 210px); }
+  .hud-ammo { top: 34%; gap: 4px; }
+  .hud-ammo-row { padding: 3px 8px 3px 4px; gap: 6px; }
+  .ammo-icon { width: 24px; height: 24px; }
+  .ammo-meta b { font-size: 12px; }
+  .hud-cargo { top: 34%; }
+  .cargo-menu { top: calc(34% + 42px); max-height: calc(100dvh - 34% - 56px); }
+  .room-gate { top: 50%; width: min(280px, 86vw); }
+  .joint-preview { width: 132px; padding: 7px 7px 6px; }
+  .joint-preview-meta { gap: 2px; }
+  body.joint-preview-open .dev-console { bottom: 184px; }
+  .teleport-banner { top: 10px; padding: 10px 14px 12px; max-width: calc(100vw - 20px); }
+  .teleport-text { font-size: 10.5px; }
+  .flight-start { bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .load-panel { padding: 9px 12px; gap: 6px; }
+}
+
+/* Phone landscape: keep panels from covering the whole view. */
+@media (max-height: 480px) and (orientation: landscape) {
+  .dock {
+    top: 8px;
+    left: 8px;
+    width: min(280px, 46vw);
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+    gap: 6px;
+  }
+  .panel { padding: 9px 11px; }
+  .panel-sub,
+  .hint { display: none; }
+  .stats { margin-bottom: 8px; padding: 7px 9px; }
+  .switch { margin-top: 4px; padding: 4px 2px; }
+  .load-panel { top: 8px; left: 8px; width: min(260px, 46vw); }
+  .dev-console { max-height: calc(100dvh - 16px); overflow-y: auto; }
 }

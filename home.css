@@ -201,6 +201,48 @@ body.home {
   }
 }
 
+/* Safe areas on notched phones. */
+.home-shell {
+  padding-left: max(clamp(24px, 7vw, 128px), env(safe-area-inset-left, 0px));
+  padding-right: max(clamp(24px, 7vw, 128px), env(safe-area-inset-right, 0px));
+}
+
+/* Short or landscape phones: keep the crest and both buttons on screen. */
+@media (max-height: 520px) {
+  .home-shell {
+    flex-direction: row;
+    justify-content: space-between;
+    gap: 16px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .home-menu {
+    order: 1;
+    align-items: flex-start;
+    gap: 10px;
+    transform: none;
+  }
+  .neon-btn {
+    width: min(46vw, 300px);
+    height: clamp(44px, 18vh, 60px);
+  }
+  .neon-btn-label { font-size: clamp(13px, 3.6vw, 18px); }
+  .home-hero { order: 2; justify-content: flex-end; }
+  .home-hero img { width: min(34vw, 190px); }
+}
+
+.neon-btn:focus-visible,
+.back-link:focus-visible {
+  outline: 2px solid var(--neon-bright);
+  outline-offset: 3px;
+}
+
+.neon-btn,
+.back-link {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -454,6 +496,23 @@ table.board-table {
 
 @media (max-width: 560px) {
   .board-crest { width: 42px; height: 42px; }
-  .back-link { padding: 9px 13px; letter-spacing: 0.12em; }
+  .back-link { padding: 11px 14px; min-height: 44px; letter-spacing: 0.12em; }
   .board-head { flex-direction: column; gap: 4px; }
+  .board-shell {
+    padding-left: max(14px, env(safe-area-inset-left, 0px));
+    padding-right: max(14px, env(safe-area-inset-right, 0px));
+  }
+  table.board-table { min-width: 440px; }
+  .board-table th,
+  .board-table td { padding-left: 9px; padding-right: 9px; }
+}
+
+@media (pointer: coarse) {
+  .back-link { min-height: 44px; }
+}
+
+@media (max-height: 480px) {
+  .board-shell { padding-top: 10px; }
+  .board-top { margin-bottom: 12px; }
+  .board-crest { width: 38px; height: 38px; }
 }

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Hive finder · 50 km sphere</title>
   <link rel="icon" href="./favicon.ico" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png" />
@@ -36,6 +36,11 @@
     </div>
     <p class="load-note" id="loadNote">assets · idle</p>
   </section>
+
+  <!-- Flight stage: starts the mission without the Enter key. -->
+  <button class="action-btn lock flight-start" id="flightStartBtn" type="button" hidden>
+    Start game
+  </button>
 
   <div class="level-fade" id="levelFade" aria-hidden="true"></div>
 
@@ -247,7 +252,7 @@
         <span class="ammo-icon">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20L19 4" fill="none"/><path d="M18.5 3.5l3 .5-.5 3z"/><path d="M3.5 18.5l3 .5-.5 3z"/><circle cx="12" cy="12" r="2.2"/></svg>
         </span>
-        <span class="ammo-meta"><small>miner</small><b id="hudAmmoMiner">25</b></span>
+        <span class="ammo-meta"><small>miner</small><b id="hudAmmoMiner">∞</b></span>
       </div>
     </section>
 

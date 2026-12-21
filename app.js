@@ -78,6 +78,7 @@ const ui = {
   loadFill: document.getElementById('loadFill'),
   loadPct: document.getElementById('loadPct'),
   loadNote: document.getElementById('loadNote'),
+  flightStartBtn: document.getElementById('flightStartBtn'),
   levelHud: document.getElementById('levelHud'),
   escBtn: document.querySelector('.hud-esc'),
   fireBtn: document.getElementById('hudFireBtn'),
@@ -650,6 +651,10 @@ function enterFlight(selection) {
   /* The load bar waits under the menu until the level builder is started. */
   ui.loadPanel.hidden = false;
   setLoadProgress(0, 'dungeon assets · queued');
+  if (ui.flightStartBtn) {
+    ui.flightStartBtn.hidden = false;
+    ui.flightStartBtn.disabled = false;
+  }
 
   ui.dock.style.display = 'none';
   ui.hint.textContent = 'W A S D thrust · hold space boost · drag to orbit · scroll to zoom · Enter to teleport';
@@ -676,6 +681,11 @@ function setLoadProgress(pct, note) {
 
 async function enterLevel() {
   if (stage !== 'flight' || !flightSelection || levelEntry) return;
+
+  if (ui.flightStartBtn) {
+    ui.flightStartBtn.hidden = true;
+    ui.flightStartBtn.disabled = true;
+  }
 
   const token = Symbol('level-entry');
   levelEntry = token;
@@ -807,6 +817,7 @@ function abortMission() {
   radarDisplay?.reset();
   minimap?.hide();
   ui.levelHud.hidden = true;
+  if (ui.flightStartBtn) ui.flightStartBtn.hidden = true;
   document.body.classList.remove('in-level');
   ui.levelFade.classList.remove('is-on');
   stage = 'selection';
@@ -886,6 +897,12 @@ window.addEventListener('wheel', (event) => {
   levelBuilder.cycleWeapon?.(dir);
   updateAmmoHud();
 }, { capture: true, passive: false });
+
+/* The flight stage's Start button does the same as Enter. */
+ui.flightStartBtn?.addEventListener('click', () => {
+  if (stage !== 'flight') return;
+  enterLevel();
+});
 
 /* Enter teleports out of the flight and into the level. */
 window.addEventListener('keydown', (event) => {
@@ -1146,6 +1163,10 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   screen.renderOnce(performance.now());
+});
+
+window.addEventListener('orientationchange', () => {
+  setTimeout(() => window.dispatchEvent(new Event('resize')), 150);
 });
 
 window.addEventListener('resize', () => {
