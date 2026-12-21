@@ -6,9 +6,9 @@
  * size band and its 3D model (drone.glb, mine.glb or soldier.glb, loaded by
  * `loadEnemyTemplates()`):
  *
- *   Drone    smallest  body sphere radius 8.0 – 9.0 m
- *   Mine     medium    body sphere radius 9.6 – 10.8 m
- *   Soldier  largest   body sphere radius 11.4 – 12.0 m
+ *   Drone    smallest  body sphere radius 4.0 – 4.5 m
+ *   Mine     medium    body sphere radius 4.8 – 5.4 m
+ *   Soldier  largest   body sphere radius 5.7 – 6.0 m
  *
  * Every enemy body is a clone of its type's model, fitted inside the type's
  * body sphere. Without a template, a primitive shape is used as fallback.
@@ -32,8 +32,10 @@ import * as THREE from 'three';
 import { GLTFLoader } from './vendor/jsm/loaders/GLTFLoader.js';
 
 export const DETECTION_FACTOR = 1.5;
-/* All enemy body radii are doubled from the original 4.0–6.0 m bands. */
-export const ENEMY_SIZE_MULTIPLIER = 2;
+/* Enemy body radii use the base 4.0–6.0 m bands at multiplier 1: half the
+   earlier doubled size, so enemies match the halved ship against the core
+   and dungeon. */
+export const ENEMY_SIZE_MULTIPLIER = 1;
 /* Visual size of each 3D enemy model relative to its body sphere. */
 export const ENEMY_MODEL_SCALES = {
   drone: 0.25,

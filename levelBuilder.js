@@ -65,6 +65,13 @@ const CAMERA_FILM_GAUGE_MM = 36;
 const DUNGEON_TO_SHIP_VOLUME = 26509;
 
 /**
+ * Half size for the hull against the core and the dungeon. The dungeon scale
+ * and the core keep the full-size hull numbers, so the ship, its debris and
+ * the enemies read as half-size inside a much larger world.
+ */
+const OBJECT_SCALE = 0.5;
+
+/**
  * Third-person camera framing. The camera starts behind, above and slightly
  * to the side of the stern, at a distance of this many hull bounding radii,
  * so every ship fills the same part of the 24 mm view.
@@ -268,7 +275,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   controls.maxPolarAngle = THREE.MathUtils.degToRad(160);
 
   /* Dim, cool light: enough to read the rock, never enough to feel bright. */
-  scene.add(new THREE.HemisphereLight(0x5d7896, 0x04060a, 0.42));
+  scene.add(new THREE.HemisphereLight(0x5d7896, 0x04060a, 0.336));
 
   const keyLight = new THREE.DirectionalLight(0xcfe0ff, 0.85);
   keyLight.position.set(0.4, 1, 0.3);
@@ -277,6 +284,13 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   const rimLight = new THREE.DirectionalLight(0x4f7fbf, 0.5);
   rimLight.position.set(-0.6, -0.5, -0.7);
   scene.add(rimLight);
+
+  /* Point light mirrored across the ship from the camera: same distance as
+     the camera, on the opposite side of the hull, so it stays on the line of
+     sight in every view. Decay 0 keeps it bright at any camera distance. */
+  const cameraBackLight = new THREE.PointLight(0xcfe0ff, 2.1, 0, 0);
+  cameraBackLight.name = 'camera-back-light';
+  scene.add(cameraBackLight);
 
   const levelRoot = new THREE.Group();
   levelRoot.name = 'level-root';
@@ -317,12 +331,12 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
   const _lockUp = new THREE.Vector3();
   const _lockQuat = new THREE.Quaternion();
   const _easeCamPos = new THREE.Vector3();
-  const _easeCamDir = new THREE.Vector3();
-  const _easeCamQuat = new THREE.Quaternion();
-  const _easeLookMatrix = new THREE.Matrix4();
+  const _easeTarget = new THREE.Vector3();
 
-  /* Target lock: seconds to ease the camera and hull back to orbit framing. */
-  const LOCK_EASE_SECONDS = 0.85;
+  /* Target lock: seconds to ease the camera back to orbit framing, and
+     seconds until the player gets orbit control back. */
+  const LOCK_EASE_SECONDS = 1.4;
+  const LOCK_EASE_CONTROL_SECONDS = 0.3;
 
   const radar = {
     active: false,
@@ -404,6 +418,11 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     spawnSeed: null,
     levelScale: 1,
     hullRadius: 0,
+    /* Hull radius before the half-size world scale; the core is sized from
+       this so it keeps its full size. */
+    referenceHullRadius: 0,
+    /* Wrapper group that shrinks the visible hull to half size in the level. */
+    shipScaleGroup: null,
     /* Volumes: hull box (ship), dungeon rooms before scaling (baked) and
        after scaling (world), and their actual ratio. */
     volumes: { ship: 0, dungeonBaked: 0, dungeonWorld: 0, ratio: 0 },
@@ -487,6 +506,13 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       pilot.detach();
       pilot = null;
     }
+    /* Put the visible hull back on the hitbox at full size for other stages. */
+    if (level.shipScaleGroup && level.shipMesh) {
+      level.shipMesh.removeFromParent();
+      level.shipHitbox?.add(level.shipMesh);
+      level.shipScaleGroup.removeFromParent();
+    }
+    level.shipScaleGroup = null;
     level.shipHitbox?.removeFromParent();
 
     for (const cave of level.caves) disposeCaveInterior(cave);
@@ -575,6 +601,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     level.spawnSeed = null;
     level.levelScale = 1;
     level.hullRadius = 0;
+    level.referenceHullRadius = 0;
     level.shipSpeedMultiplier = 1;
     level.volumes = { ship: 0, dungeonBaked: 0, dungeonWorld: 0, ratio: 0 };
     levelRoot.clear();
@@ -844,8 +871,9 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z);
       if (!(maxDim > 0)) return;
+      const coreHullRadius = level.referenceHullRadius || level.hullRadius;
       const scale =
-        ((level.hullRadius * CORE_DIAMETER_HULL_RADII) / maxDim) * CORE_MODEL_SCALE;
+        ((coreHullRadius * CORE_DIAMETER_HULL_RADII) / maxDim) * CORE_MODEL_SCALE;
       const mid = box.getCenter(new THREE.Vector3());
       /* Half the core's largest side: the radius enemies keep clear of. */
       const coreRadius = (maxDim * scale) / 2;
@@ -874,20 +902,15 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
           level.coreRadius = coreRadius;
         }
 
-        /* Collect the glowing (emissive) materials so they can pulse. */
-        const seen = new Set();
+        /* The core does not glow: black emissive and zero intensity. */
         model.traverse((node) => {
           const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
           for (const mat of mats) {
-            if (seen.has(mat) || !mat.emissive) continue;
-            const lit = mat.emissive.r + mat.emissive.g + mat.emissive.b > 0 || Boolean(mat.emissiveMap);
-            if (!lit) continue;
-            seen.add(mat);
-            level.coreGlow.push({
-              material: mat,
-              base: mat.emissiveIntensity ?? 1,
-              phase: level.coreGlow.length * 1.3,
-            });
+            if (!mat.emissive) continue;
+            mat.emissive.setRGB(0, 0, 0);
+            mat.emissiveIntensity = 0;
+            if ('emissiveMap' in mat) mat.emissiveMap = null;
+            mat.needsUpdate = true;
           }
         });
       }
@@ -1172,7 +1195,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     const caveFree = spawn.clearRadius > 0 ? spawn.clearRadius * level.levelScale : 0;
     const coreRadius = level.coreRadius > 0
       ? level.coreRadius
-      : level.hullRadius * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
+      : (level.referenceHullRadius || level.hullRadius)
+        * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
 
     let pool;
     try {
@@ -1843,7 +1867,8 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
        staggered timers, hover there, then fly back to the nearest flock. */
     const coreRadius = level.coreRadius > 0
       ? level.coreRadius
-      : level.hullRadius * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
+      : (level.referenceHullRadius || level.hullRadius)
+        * CORE_DIAMETER_HULL_RADII * CORE_MODEL_SCALE * 0.5;
     let streamed = 0;
     if (coreRadius > 0) {
       for (const flock of level.enemyFlocks) {
@@ -2094,9 +2119,16 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     if (!hitbox) return null;
 
     const hull = hullMetrics(hitbox);
-    const { radius: hullRadius } = hull;
-    level.shipLength = hull.length;
-    level.shipHalf.set(hull.size.x / 2, hull.size.y / 2, hull.size.z / 2);
+    /* The dungeon and core keep the scale of the full-size hull; the ship
+       itself shrinks to half, so the world feels much larger. */
+    const referenceHullRadius = hull.radius;
+    const hullRadius = referenceHullRadius * OBJECT_SCALE;
+    level.shipLength = hull.length * OBJECT_SCALE;
+    level.shipHalf.set(
+      (hull.size.x * OBJECT_SCALE) / 2,
+      (hull.size.y * OBJECT_SCALE) / 2,
+      (hull.size.z * OBJECT_SCALE) / 2,
+    );
     const bands = spawnBands();
     /* Spawn in the cavern that the picked entry point sits in: the entry point
        is the centre of the route's first child sphere. */
@@ -2126,6 +2158,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     /* ---- scale the level off the hull, by the spawn room's volume ---- */
     level.levelScale = band ? volumeScale(hull.size, band.R) : 1;
     level.hullRadius = hullRadius;
+    level.referenceHullRadius = referenceHullRadius;
     {
       const ship = shipVolume(hull.size);
       const baked = band ? roomVolumeBaked(band.R) : 0;
@@ -2210,11 +2243,22 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     hitbox.visible = true;
     hitbox.scale.setScalar(1);
 
-    if (level.shipMesh && level.shipMesh.parent !== hitbox) {
+    /* Shrink the visible hull to half size around the hitbox centre. The
+       hitbox stays at scale 1, so wall checks, camera framing and the shield
+       use the smaller hull numbers directly. */
+    if (level.shipMesh) {
+      let scaleGroup = hitbox.getObjectByName('ship-scale');
+      if (!scaleGroup) {
+        scaleGroup = new THREE.Group();
+        scaleGroup.name = 'ship-scale';
+        scaleGroup.scale.setScalar(OBJECT_SCALE);
+        hitbox.add(scaleGroup);
+      }
       level.shipMesh.removeFromParent();
-      hitbox.add(level.shipMesh);
+      scaleGroup.add(level.shipMesh);
+      level.shipMesh.rotation.set(0, 0, 0);
+      level.shipScaleGroup = scaleGroup;
     }
-    if (level.shipMesh) level.shipMesh.rotation.set(0, 0, 0);
 
     /* Collect the hull's turrets for firing. */
     level.turrets = [];
@@ -2743,23 +2787,25 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return best;
   }
 
-  /** Remember the camera orbit pose and hull heading before a lock. */
+  /** Remember the camera orbit pose before a lock. */
   function captureOrbitPose() {
     const shipPos = level.shipHitbox.position;
     return {
       offset: camera.position.clone().sub(shipPos),
       targetOffset: controls.target.clone().sub(shipPos),
-      shipQuat: level.shipHitbox.quaternion.clone(),
     };
   }
 
   /**
-   * Turn the lock off. With `instant` false (the normal case) the camera and
-   * hull ease back to the orbit pose; `instant` snaps back for teleports.
+   * Turn the lock off. With `instant` false (the normal case) the camera eases
+   * back to the orbit pose and the hull keeps its locked heading; `instant`
+   * snaps back for teleports.
    */
   function clearTargetLock(instant = false) {
     if (!level.targetLock) return;
     const lock = level.targetLock;
+    /* Read the locked look point before the lock is cleared. */
+    const lockedTarget = (lockTargetPosition() ?? controls.target).clone();
     level.targetLock = null;
     if (!pilot || !level.shipHitbox) {
       lockEase = null;
@@ -2767,19 +2813,22 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     }
     if (instant) {
       lockEase = null;
+      pilot.orbitOverride = false;
       controls.target.copy(level.shipHitbox.position);
       controls.enabled = true;
       controls.update();
       return;
     }
+    /* The locked view looks at the target, not at the ship. */
     lockEase = {
       elapsed: 0,
       duration: LOCK_EASE_SECONDS,
+      controlAt: LOCK_EASE_CONTROL_SECONDS,
       orbit: lock.orbit,
-      fromShipQuat: level.shipHitbox.quaternion.clone(),
       fromCamPos: camera.position.clone(),
-      fromCamQuat: camera.quaternion.clone(),
+      fromTarget: lockedTarget,
     };
+    pilot.orbitOverride = true;
     controls.enabled = false;
     controls.target.copy(level.shipHitbox.position);
   }
@@ -2799,6 +2848,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     /* Keep the orbit pose from before the lock, even if an ease is running. */
     const orbit = lockEase?.orbit ?? captureOrbitPose();
     lockEase = null;
+    pilot.orbitOverride = false;
     level.targetLock = {
       ...candidate,
       cameraDistance: Math.min(controls.maxDistance, Math.max(controls.minDistance, distance)),
@@ -2808,33 +2858,38 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     return true;
   }
 
-  /** Ease the camera and hull from the locked pose back to the orbit pose. */
+  /** Ease the camera from the locked pose back to the orbit pose. */
   function updateLockEase(dt) {
     if (!lockEase || !level.shipHitbox) return;
     lockEase.elapsed += dt;
     const t = Math.min(1, lockEase.elapsed / lockEase.duration);
-    const k = 1 - Math.pow(1 - t, 3);
+    /* Smootherstep: zero speed and zero acceleration at both ends, so the
+       glide starts softly, never jerks, and settles without a bump. */
+    const k = t * t * t * (t * (6 * t - 15) + 10);
     const shipPos = level.shipHitbox.position;
     const orbit = lockEase.orbit;
 
-    /* Hull turns back to the heading it had before the lock. */
-    level.shipHitbox.quaternion.slerpQuaternions(lockEase.fromShipQuat, orbit.shipQuat, k);
-
-    /* Camera glides back to the orbit position and target from before the lock. */
+    /* The hull keeps the heading from the locked view; only the camera
+       glides back to the orbit position and look target from before the lock. */
     _easeCamPos.copy(shipPos).add(orbit.offset);
     camera.position.lerpVectors(lockEase.fromCamPos, _easeCamPos, k);
-    controls.target.copy(shipPos).add(orbit.targetOffset);
+    _easeTarget.copy(shipPos).add(orbit.targetOffset);
+    controls.target.lerpVectors(lockEase.fromTarget, _easeTarget, k);
 
-    _easeCamDir.subVectors(controls.target, camera.position);
-    if (_easeCamDir.lengthSq() > 1e-9) {
-      _easeLookMatrix.lookAt(camera.position, controls.target, _lockUp.set(0, 1, 0));
-      _easeCamQuat.setFromRotationMatrix(_easeLookMatrix);
-      camera.quaternion.slerpQuaternions(lockEase.fromCamQuat, _easeCamQuat, k);
-    }
+    /* Both the eye and the point it looks at glide, so the view turns
+       smoothly and matches what orbit control will use when it returns. */
     clampCameraToWalls();
+    camera.lookAt(controls.target);
+
+    /* Orbit control returns early, while the camera is still settling. */
+    if (!controls.enabled && lockEase.elapsed >= lockEase.controlAt) {
+      controls.enabled = true;
+    }
+    if (controls.enabled) controls.update();
 
     if (t >= 1) {
       lockEase = null;
+      pilot.orbitOverride = false;
       controls.enabled = true;
       controls.update();
     }
@@ -3144,9 +3199,18 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     }
   }
 
+  function updateCameraBackLight() {
+    if (!level.shipHitbox) return;
+    cameraBackLight.position
+      .copy(level.shipHitbox.position)
+      .multiplyScalar(2)
+      .sub(camera.position);
+  }
+
   function update(dt) {
     if (!level.spawn) {
       controls.update();
+      updateCameraBackLight();
       return;
     }
 
@@ -3193,6 +3257,7 @@ export function createLevelBuilderModule({ renderer, onRadarDetect = null } = {}
     /* Enemies spin, flock and watch for the player; the radar sweeps. */
     updateEnemies(dt);
     updateRadar(dt);
+    updateCameraBackLight();
   }
 
   function render() {

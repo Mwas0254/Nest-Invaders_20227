@@ -130,6 +130,9 @@ export class ShipController {
     this._boostHeld = false;
 
     this.enabled = true;
+    /* Set while a camera ease drives the camera; the pilot then leaves
+       OrbitControls.update() to that ease. */
+    this.orbitOverride = false;
     this.previousPos = shipGroup.position.clone();
 
     this._forward = new THREE.Vector3();
@@ -433,7 +436,7 @@ export class ShipController {
     this.controls.target
       .copy(this.shipGroup.position)
       .addScaledVector(right, this.framingLateral);
-    this.controls.update();
+    if (!this.orbitOverride) this.controls.update();
     if (this.resolveCamera) this.resolveCamera(this);
     this.previousPos.copy(this.shipGroup.position);
   }

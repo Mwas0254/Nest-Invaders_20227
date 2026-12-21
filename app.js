@@ -52,7 +52,7 @@ controls.autoRotate = true;
 controls.autoRotateSpeed = 0.3;
 controls.addEventListener('start', () => { controls.autoRotate = false; });
 
-scene.add(new THREE.HemisphereLight(0xa9c9ff, 0x080e18, 1.45));
+scene.add(new THREE.HemisphereLight(0xa9c9ff, 0x080e18, 1.16));
 
 const keyLight = new THREE.DirectionalLight(0xffffff, 2.3);
 keyLight.position.set(70, 120, 90);
@@ -320,7 +320,7 @@ flightControls.minPolarAngle = THREE.MathUtils.degToRad(20);
 flightControls.maxPolarAngle = THREE.MathUtils.degToRad(160);
 flightControls.target.set(0, 0, 0);
 
-flightScene.add(new THREE.HemisphereLight(0xbcd4ff, 0x05080f, 1.25));
+flightScene.add(new THREE.HemisphereLight(0xbcd4ff, 0x05080f, 1.0));
 
 const flightSun = new THREE.DirectionalLight(0xffffff, 2.6);
 flightSun.position.set(140, 200, 110);
@@ -329,6 +329,19 @@ flightScene.add(flightSun);
 const flightRim = new THREE.DirectionalLight(0x6d9dff, 1.3);
 flightRim.position.set(-170, -70, -140);
 flightScene.add(flightRim);
+
+/* Point light mirrored across the ship from the camera: same distance as the
+   camera, on the opposite side of the hull, so it sits on the line of sight.
+   Decay 0 keeps it bright at any camera distance. */
+const flightBackLight = new THREE.PointLight(0xcfe0ff, 2.8, 0, 0);
+flightBackLight.name = 'camera-back-light';
+flightScene.add(flightBackLight);
+
+/** Put the flight point light opposite the camera, mirrored through the ship. */
+function updateFlightBackLight() {
+  const shipPos = flightShip ? flightShip.position : flightControls.target;
+  flightBackLight.position.copy(shipPos).multiplyScalar(2).sub(flightCamera.position);
+}
 
 /**
  * White stars scattered just inside the camera's far clipping plane. They are
@@ -675,6 +688,7 @@ function enterFlight(selection) {
   ui.hint.textContent = 'W A S D thrust · hold space boost · drag to orbit · scroll to zoom · Enter to teleport';
   labelRenderer.domElement.style.display = 'none';
 
+  updateFlightBackLight();
   renderer.render(flightScene, flightCamera);
 }
 
@@ -1156,6 +1170,7 @@ function frame(now) {
 
   if (stage === 'flight') {
     shipController?.update(dt);
+    updateFlightBackLight();
 
     /* Free slabs still drift and tumble in world space. */
 
